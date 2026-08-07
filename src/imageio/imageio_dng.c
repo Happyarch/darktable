@@ -703,6 +703,16 @@ static void _set_float_dng_metadata(TIFF *tif,
   TIFFSetField(tif, TIFFTAG_SOFTWARE, software);
   g_free(software);
 
+  // Camera identity. RawSpeed resolves its decoder from IFD0 Make/Model, so
+  // without these it cannot identify the file at all; UniqueCameraModel is
+  // required by DNG and is not carried by an Exif blob copied from the source.
+  if(req->camera_maker && req->camera_maker[0])
+    TIFFSetField(tif, TIFFTAG_MAKE, req->camera_maker);
+  if(req->camera_model && req->camera_model[0])
+    TIFFSetField(tif, TIFFTAG_MODEL, req->camera_model);
+  if(req->camera_makermodel && req->camera_makermodel[0])
+    TIFFSetField(tif, TIFFTAG_UNIQUECAMERAMODEL, req->camera_makermodel);
+
   const uint8_t dng_version[4]  = { 1, 4, 0, 0 };
   const uint8_t dng_backward[4] = { 1, 2, 0, 0 };
   TIFFSetField(tif, TIFFTAG_DNGVERSION, dng_version);

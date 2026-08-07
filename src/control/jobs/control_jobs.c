@@ -419,6 +419,11 @@ typedef struct dt_control_merge_hdr_t
   float epsw;
   dt_aligned_pixel_t wb_coeffs;
   float adobe_XYZ_to_CAM[4][3];
+  // Camera identity, copied from the reference frame for the merged DNG's IFD0.
+  // RawSpeed selects its decoder from Make/Model, so a merged file without them
+  // cannot be identified on re-import.
+  char camera_maker[64];
+  char camera_model[64];
   char camera_makermodel[128];
 
   // auto-alignment of exposure brackets (handheld / shaky tripod). When
@@ -572,6 +577,11 @@ static int _control_merge_hdr_process(dt_imageio_module_data_t *datai,
     for(int j = 0; j < 6; j++)
       for(int i = 0; i < 6; i++)
         d->sensor_xtrans[j][i] = image.buf_dsc.xtrans[j][i];
+
+    g_strlcpy(d->camera_maker, image.camera_maker, sizeof(d->camera_maker));
+    g_strlcpy(d->camera_model, image.camera_model, sizeof(d->camera_model));
+    g_strlcpy(d->camera_makermodel, image.camera_makermodel,
+              sizeof(d->camera_makermodel));
 
     d->pixels = calloc((size_t)datai->width * datai->height, sizeof(float));
     d->weight = calloc((size_t)datai->width * datai->height, sizeof(float));
@@ -1017,6 +1027,9 @@ static int32_t _control_merge_hdr_job_run(dt_job_t *job)
   req.whitelevel = 1.0f;
   req.wb_coeffs = d.wb_coeffs;
   req.adobe_XYZ_to_CAM = d.adobe_XYZ_to_CAM;
+  req.camera_maker = d.camera_maker;
+  req.camera_model = d.camera_model;
+  req.camera_makermodel = d.camera_makermodel;
   req.exif = exif;
   req.exif_len = exif_len;
   req.coverage = d.coverage;

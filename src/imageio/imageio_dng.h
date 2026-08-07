@@ -97,6 +97,21 @@ typedef struct dt_imageio_dng_write_request_t
   const float *wb_coeffs;               // camera-RGB raw-to-white multipliers (3)
   const float (*adobe_XYZ_to_CAM)[3];   // XYZ->cameraRGB (4x3, first 3 rows used)
 
+  // Camera identity, written as IFD0 TIFF tags. These are NOT redundant with the
+  // Exif blob applied afterwards: RawSpeed looks up the camera from IFD0
+  // Make/Model when it selects a decoder (without them it reports "Failed to
+  // find MAKE entry"), and UniqueCameraModel is a DNG-specific tag that an Exif
+  // blob copied from the source raw does not carry at all.
+  //
+  // The photographic Exif -- FocalLength, FNumber, SubjectDistance,
+  // FocalLengthIn35mmFilm, focal-plane resolution -- is deliberately NOT written
+  // here. dt_exif_write_blob() supplies it from the source frame after this
+  // writer closes the file, and duplicating it through libtiff's EXIF IFD risks
+  // exiv2 replacing the block and losing whichever copy it did not author.
+  const char *camera_maker;       // NULL/empty to omit
+  const char *camera_model;       // NULL/empty to omit
+  const char *camera_makermodel;  // NULL/empty to omit; becomes UniqueCameraModel
+
   const void *exif;  // optional Exif blob to embed (NULL = skip)
   int exif_len;
 
