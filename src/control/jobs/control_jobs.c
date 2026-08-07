@@ -978,38 +978,42 @@ static int32_t _control_merge_hdr_job_run(dt_job_t *job)
   for(int seq = 1; g_file_test(pathname, G_FILE_TEST_EXISTS); seq++)
     snprintf(c, free_space, "-hdr_%02d.dng", seq);
 
-  // Fall back to an active-area-only canvas if the decoder gave us geometry that
-  // does not contain the active area. That should not happen, but the writer
-  // refuses insane geometry outright, and losing the sensor margin is a far
-  // better failure than losing the merge.
+  // Canvas choice: the ACTIVE AREA is the canvas, not the full sensor.
+  //
+  // The plan called for reconstructing the full sensor canvas and marking the
+  // active area with ActiveArea, so the merged file would describe the same
+  // sensor its source described. Measurement says that is the wrong trade here.
+  // Re-importing a float DNG does NOT honor ActiveArea / DefaultCropOrigin /
+  // DefaultCropSize: a 6048x4024 canvas declaring a 6022x4024 active area comes
+  // back as 6048x4024, so the reconstruction would add a black margin to every
+  // merged file that the old active-area-only writer never had.
+  //
+  // Writing the active area directly is also closer to the actual goal, not
+  // merely safer. The point of the geometry work is that the merged file gets
+  // the SAME lens correction as its source -- and darktable corrects the source
+  // ARW at its active dimensions (6022x4024 for the A7 II), not at the full
+  // sensor. Matching the active area is parity; the full canvas would have been
+  // a different reference frame from the one the source is corrected in.
+  //
+  // The full-canvas path is kept intact in the writer, and everything needed to
+  // drive it is captured above, because it is the right answer for source DNGs
+  // that carry a real ActiveArea -- which are out of scope until there is a
+  // fixture (see plan D3b). To re-enable: set full_width/full_height from
+  // d.full_wd/d.full_ht and active_x/active_y from d.crop_x/d.crop_y, and switch
+  // the CFA phase to d.sensor_filter / d.sensor_xtrans.
   dt_imageio_dng_write_request_t req = { 0 };
   req.filename = pathname;
   req.pixel = d.pixels;
   req.geo.active_width = d.wd;
   req.geo.active_height = d.ht;
-  if(d.full_wd >= d.crop_x + d.wd && d.full_ht >= d.crop_y + d.ht
-     && d.crop_x >= 0 && d.crop_y >= 0)
-  {
-    req.geo.full_width = d.full_wd;
-    req.geo.full_height = d.full_ht;
-    req.geo.active_x = d.crop_x;
-    req.geo.active_y = d.crop_y;
-    req.filter = d.sensor_filter;
-    req.xtrans = (const uint8_t (*)[6])d.sensor_xtrans;
-  }
-  else
-  {
-    dt_print(DT_DEBUG_ALWAYS,
-             "[hdr merge] sensor geometry %dx%d does not contain active area "
-             "%dx%d+%d+%d; writing active area only",
-             d.full_wd, d.full_ht, d.wd, d.ht, d.crop_x, d.crop_y);
-    req.geo.full_width = d.wd;
-    req.geo.full_height = d.ht;
-    // The active area now IS the canvas, so the crop-shifted CFA phase is again
-    // the correct description of it.
-    req.filter = d.first_filter;
-    req.xtrans = (const uint8_t (*)[6])d.first_xtrans;
-  }
+  req.geo.full_width = d.wd;
+  req.geo.full_height = d.ht;
+  req.geo.active_x = 0;
+  req.geo.active_y = 0;
+  // The active area IS the canvas, so the crop-shifted CFA phase that the merge
+  // already computes is the correct description of it.
+  req.filter = d.first_filter;
+  req.xtrans = (const uint8_t (*)[6])d.first_xtrans;
   req.whitelevel = 1.0f;
   req.wb_coeffs = d.wb_coeffs;
   req.adobe_XYZ_to_CAM = d.adobe_XYZ_to_CAM;
