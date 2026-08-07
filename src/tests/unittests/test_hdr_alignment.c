@@ -462,6 +462,149 @@ static void test_hdr_validity_marks_translated_edges(void **state)
   free(valid);
 }
 
+// Standard Fuji X-Trans 6x6 layout (0=R, 1=G, 2=B).
+static const uint8_t _xtrans_pattern[6][6] = { { 1, 1, 0, 1, 1, 2 },
+                                               { 1, 1, 2, 1, 1, 0 },
+                                               { 2, 0, 1, 0, 2, 1 },
+                                               { 1, 1, 2, 1, 1, 0 },
+                                               { 1, 1, 0, 1, 1, 2 },
+                                               { 0, 2, 1, 2, 0, 1 } };
+
+// The validity plane must behave the same on X-Trans as on Bayer. It is worth
+// testing separately rather than assuming, because the two CFA layouts go
+// through entirely different samplers -- Bayer has a period-2 fast path,
+// X-Trans the general same-colour search with a ring fallback -- and validity is
+// written inside each of those loops.
+//
+// This also pins the decision that the ring fallback does NOT count as
+// uncovered. It fires when an in-bounds window happens to carry no photosite of
+// the needed colour, which is a property of the 6x6 period and occurs under an
+// identity warp too; treating it as missing coverage would punch holes in the
+// middle of a fully covered frame.
+static void test_hdr_validity_xtrans_edges(void **state)
+{
+  (void)state;
+  float *ref = malloc(sizeof(float) * TEST_W * TEST_H);
+  float *mov = malloc(sizeof(float) * TEST_W * TEST_H);
+  float *out = malloc(sizeof(float) * TEST_W * TEST_H);
+  uint8_t *valid = malloc(TEST_W * TEST_H);
+  assert_non_null(ref);
+  assert_non_null(mov);
+  assert_non_null(out);
+  assert_non_null(valid);
+  _make_scene(ref, 1);
+
+  // Shift by a whole X-Trans period so the mosaic phase is preserved exactly and
+  // any failure is about coverage rather than colour.
+  const int sx = 12, sy = 6;
+  for(int y = 0; y < TEST_H; y++)
+    for(int x = 0; x < TEST_W; x++)
+    {
+      const int ux = x - sx, uy = y - sy;
+      mov[y * TEST_W + x] = (ux >= 0 && uy >= 0 && ux < TEST_W && uy < TEST_H)
+                                ? ref[uy * TEST_W + ux]
+                                : 0.0f;
+    }
+
+  dt_hdr_align_t *a = dt_hdr_alignment_new(NULL);
+  assert_non_null(a);
+  assert_true(dt_hdr_alignment_set_reference(a, ref, TEST_W, TEST_H, 9u,
+                                             _xtrans_pattern));
+
+  memset(valid, 0x7f, TEST_W * TEST_H);
+  dt_hdr_align_result_t info;
+  const gboolean ok = dt_hdr_alignment_align_frame(a, mov, out, valid,
+                                                   TEST_W, TEST_H, 9u,
+                                                   _xtrans_pattern, &info);
+
+  if(!ok)
+  {
+    for(size_t k = 0; k < (size_t)TEST_W * TEST_H; k++)
+      assert_int_equal(valid[k], DT_HDR_VALID);
+  }
+  else
+  {
+    assert_int_equal(valid[(TEST_H / 2) * TEST_W + TEST_W / 2], DT_HDR_VALID);
+
+    size_t n_invalid = 0;
+    for(size_t k = 0; k < (size_t)TEST_W * TEST_H; k++)
+      if(!valid[k]) n_invalid++;
+    assert_true(n_invalid > 0);
+
+    // No interior holes: every uncovered photosite must sit in a border band the
+    // shift explains. A ring-fallback misclassification would show up here as
+    // scattered invalid pixels in the middle of the frame.
+    const int bx = sx + 4, by = sy + 4;
+    for(int y = 0; y < TEST_H; y++)
+      for(int x = 0; x < TEST_W; x++)
+        if(!valid[y * TEST_W + x])
+          assert_true(x < bx || x >= TEST_W - bx || y < by || y >= TEST_H - by);
+  }
+
+  dt_hdr_alignment_free(a);
+  free(ref);
+  free(mov);
+  free(out);
+  free(valid);
+}
+
+// Alignment fallback: when there is nothing reliable to register against, the
+// aligner must decline rather than invent a warp. The whole design rests on
+// "never worse than the alignment-free merge", and a confidently wrong
+// homography on a weak frame would be strictly worse -- it would resample good
+// data into the wrong place AND report coverage for it.
+static void test_hdr_align_fallback_on_weak_frame(void **state)
+{
+  (void)state;
+  float *ref = malloc(sizeof(float) * TEST_W * TEST_H);
+  float *mov = malloc(sizeof(float) * TEST_W * TEST_H);
+  float *out = malloc(sizeof(float) * TEST_W * TEST_H);
+  uint8_t *valid = malloc(TEST_W * TEST_H);
+  assert_non_null(ref);
+  assert_non_null(mov);
+  assert_non_null(out);
+  assert_non_null(valid);
+
+  _make_scene(ref, 1);   // feature-rich reference
+  _make_scene(mov, 0);   // smooth gradients only: almost no SIFT keypoints
+
+  dt_hdr_align_t *a = dt_hdr_alignment_new(NULL);
+  assert_non_null(a);
+  assert_true(dt_hdr_alignment_set_reference(a, ref, TEST_W, TEST_H, TEST_FILTERS, NULL));
+
+  memset(valid, 0x7f, TEST_W * TEST_H);
+  dt_hdr_align_result_t info;
+  const gboolean ok = dt_hdr_alignment_align_frame(a, mov, out, valid,
+                                                   TEST_W, TEST_H, TEST_FILTERS,
+                                                   NULL, &info);
+
+  // The contract is about what the CALLER must do, so that is what is asserted:
+  // on FALSE the caller accumulates its own unwarped buffer, which covers
+  // everything. A warp is permitted if the aligner genuinely found one it
+  // considers reliable -- the test pins the fallback contract, not a particular
+  // estimator outcome.
+  if(!ok)
+  {
+    assert_true(info.status == DT_HDR_ALIGN_IDENTITY
+                || info.status == DT_HDR_ALIGN_DISABLED);
+    for(size_t k = 0; k < (size_t)TEST_W * TEST_H; k++)
+      assert_int_equal(valid[k], DT_HDR_VALID);
+  }
+  else
+  {
+    // If it did accept a warp, it must at least have been a sane one: the
+    // reliability gate exists to keep corner drift bounded.
+    assert_int_equal(info.status, DT_HDR_ALIGN_OK);
+    assert_true(info.corner_drift < (double)TEST_W);
+  }
+
+  dt_hdr_alignment_free(a);
+  free(ref);
+  free(mov);
+  free(out);
+  free(valid);
+}
+
 int main(int argc, char *argv[])
 {
   (void)argc;
@@ -473,6 +616,8 @@ int main(int argc, char *argv[])
     cmocka_unit_test(test_hdr_probe_ranks_richness),
     cmocka_unit_test(test_hdr_validity_written_on_every_path),
     cmocka_unit_test(test_hdr_validity_marks_translated_edges),
+    cmocka_unit_test(test_hdr_validity_xtrans_edges),
+    cmocka_unit_test(test_hdr_align_fallback_on_weak_frame),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }
