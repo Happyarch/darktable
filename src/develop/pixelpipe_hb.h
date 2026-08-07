@@ -426,6 +426,32 @@ float *dt_dev_get_raster_mask(dt_dev_pixelpipe_iop_t *piece,
                               const dt_mask_id_t raster_mask_id,
                               const struct dt_iop_module_t *target_module,
                               gboolean *free_mask);
+/* Transform an auxiliary raster that enters the pipe at the IMAGE ORIGIN rather
+   than at some module's output, applying every geometric module up to (and
+   including) @p target_module.
+
+   The HDR merge coverage plane is the motivating case: it describes which
+   photosites every bracket frame actually measured, so it is a property of the
+   image itself and has no source module to hang off. It still has to survive the
+   same distortions the pixels do -- above all lens correction, which is exactly
+   what moves the uncovered edges.
+
+   @p mask is an 8-bit plane at image resolution (@p mask_width x @p mask_height,
+   non-zero meaning covered). It is resampled to the pipe's input geometry and
+   then walked forward. Resampling is bilinear, which combined with the caller
+   thresholding just below 1.0 is conservative in the right direction: any
+   destination sample that drew on even one uncovered photosite lands under the
+   threshold and is treated as uncovered.
+
+   Returns a newly allocated float mask that the caller frees with dt_free_align(),
+   with @p out_roi set to its geometry, or NULL on failure. */
+float *dt_dev_transform_image_raster(struct dt_dev_pixelpipe_iop_t *piece,
+                                     const uint8_t *mask,
+                                     const int mask_width,
+                                     const int mask_height,
+                                     const struct dt_iop_module_t *target_module,
+                                     dt_iop_roi_t *out_roi);
+
 // some helper functions related to the details mask interface
 void dt_dev_clear_scharr_mask(dt_dev_pixelpipe_t *pipe);
 
