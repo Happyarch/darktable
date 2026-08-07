@@ -25,6 +25,16 @@ if(WIN32)
     _copy_required_library(test_hdr_alignment lib_darktable)
 endif(WIN32)
 
+# HDR merge float DNG writer + coverage-mask reader. Reads every assertion back
+# out of the file with libtiff rather than trusting the writer's return value.
+add_cmocka_test(test_imageio_dng_hdr
+                SOURCES test_imageio_dng_hdr.c
+                LINK_LIBRARIES lib_darktable cmocka ${TIFF_LIBRARIES})
+
+if(WIN32)
+    _copy_required_library(test_imageio_dng_hdr lib_darktable)
+endif(WIN32)
+
 # Largest-covered-rectangle search for the HDR coverage crop. Checked against a
 # brute-force oracle, so it needs nothing from the pixelpipe or the GUI.
 add_cmocka_test(test_coverage_bounds

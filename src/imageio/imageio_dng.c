@@ -1113,11 +1113,16 @@ uint8_t *dt_imageio_dng_read_transparency_mask(const char *filename,
       break;
     }
 
+    // Read from row 0, not from y0. The mask is DEFLATE-compressed, and a
+    // compressed strip has no random access: asking libtiff for a scanline in
+    // the middle of one fails outright with "Compression algorithm does not
+    // support random access". Rows before the active area are decoded and
+    // discarded, which costs nothing worth optimising against a mask this size.
     gboolean ok = TRUE;
-    for(uint32_t y = y0; y < y1 && ok; y++)
+    for(uint32_t y = 0; y < y1 && ok; y++)
     {
       if(TIFFReadScanline(tif, row, y, 0) < 0) ok = FALSE;
-      else memcpy(out + (size_t)(y - y0) * out_w, row + x0, out_w);
+      else if(y >= y0) memcpy(out + (size_t)(y - y0) * out_w, row + x0, out_w);
     }
     dt_free_align(row);
 
