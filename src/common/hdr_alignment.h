@@ -62,6 +62,11 @@ typedef struct dt_hdr_align_result_t
 /* Opaque per-merge alignment state.  Holds the cached reference proxy. */
 typedef struct dt_hdr_align_t dt_hdr_align_t;
 
+/* Value marking a covered photosite in a geometric-validity plane.  255 rather
+ * than 1 so the plane can be handed straight to an 8-bit DNG transparency mask
+ * and to image debug dumps without rescaling. */
+#define DT_HDR_VALID 255
+
 /* Runtime-tunable alignment parameters.  These mirror the compile-time defaults
  * (DT_HDR_PROXY_SCALE etc.) but let the merge job override them per run from the
  * user's preferences.  Pass NULL to dt_hdr_alignment_new() to use the defaults. */
@@ -110,10 +115,28 @@ gboolean dt_hdr_alignment_set_reference(dt_hdr_align_t *a,
  *    is returned.  `info->status` (if non-NULL) still carries the alignment
  *    decision (OK / IDENTITY / DISABLED) regardless of the return value.
  *
- * `out` may not alias `mosaic`.  `info` may be NULL. */
+ * `valid` is the optional geometric-validity plane (caller-allocated,
+ * width*height bytes; pass NULL if not wanted).  Unlike `out`, it is ALWAYS
+ * fully written before this function returns, on both the TRUE and every FALSE
+ * path, so the caller never has to reason about which branch it took:
+ *
+ *   DT_HDR_VALID (255)  this destination photosite was reconstructed entirely
+ *                       from source photosites inside the moving frame
+ *   0                   it was not, and must not contribute to the merge
+ *
+ * A destination photosite counts as valid only when its inverse-mapped source
+ * coordinate AND the whole same-color tent window supporting it lie inside the
+ * source.  Coordinates outside the source are NOT clamped into validity -- the
+ * samplers still clamp, because a defined pixel value must be written, but the
+ * clamped result is exactly what this plane marks invalid.  Every FALSE path
+ * accumulates the caller's unwarped `mosaic`, which covers the full canvas, so
+ * those paths fill `valid` entirely with DT_HDR_VALID.
+ *
+ * `out` may not alias `mosaic`.  `info` and `valid` may be NULL. */
 gboolean dt_hdr_alignment_align_frame(dt_hdr_align_t *a,
                                       const float *mosaic,
                                       float *out,
+                                      uint8_t *valid,
                                       int width,
                                       int height,
                                       uint32_t filters,

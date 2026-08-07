@@ -428,6 +428,18 @@ typedef struct dt_control_merge_hdr_t
   gboolean align_enabled;
   float *aligned_buf;  // scratch holding the warped moving frame (wd*ht)
 
+  // Common coverage: the set of photosites every accepted frame actually
+  // measured.  Seeded fully covered by the reference frame (which is never
+  // warped, so it covers its own canvas everywhere) and then intersected with
+  // each moving frame's geometric-validity plane.  This is deliberately NOT a
+  // crop: the merge keeps writing the full reference-sized canvas, and the
+  // uncovered margin is carried downstream as a mask so that lens correction,
+  // which moves those edges again, is applied before anything decides where the
+  // final rectangle goes.  NULL when alignment is off => no mask is emitted and
+  // the merge behaves exactly as before.
+  uint8_t *coverage;     // wd*ht, DT_HDR_VALID or 0
+  uint8_t *frame_valid;  // wd*ht scratch, one moving frame's validity plane
+
   // auto-reference pre-pass: pick the richest-feature frame as the reference.
   gboolean probe_mode;          // set during the feature-probe pre-pass
   int probe_best_count;         // best SIFT feature count seen so far
@@ -613,6 +625,7 @@ static int _control_merge_hdr_process(dt_imageio_module_data_t *datai,
   // alignment is disabled / built without OpenCV) we fall back to the raw
   // unaligned mosaic, i.e. the legacy behavior.
   const float *in_buf = (const float *)ivoid;
+  const uint8_t *frame_valid = NULL;
   if(d->align_enabled && d->align)
   {
     dt_print(DT_DEBUG_HDR_MERGE, "Processing image %d/%d: imgid %d", num, total, imgid);
@@ -621,13 +634,43 @@ static int _control_merge_hdr_process(dt_imageio_module_data_t *datai,
       dt_print(DT_DEBUG_HDR_MERGE, "  Reference image (no alignment needed)");
       if(dt_hdr_alignment_set_reference(d->align, (const float *)ivoid, d->wd, d->ht,
                                         d->first_filter, d->first_xtrans))
+      {
         d->aligned_buf = dt_alloc_align_float((size_t)d->wd * d->ht);
+        // The reference is never warped, so it covers its whole canvas: seed the
+        // running intersection all-valid.  Both planes are allocated together --
+        // if either fails, coverage tracking stays off rather than half-armed,
+        // and the merge degrades to its pre-existing maskless behavior.
+        d->coverage = dt_alloc_align_type(uint8_t, (size_t)d->wd * d->ht);
+        d->frame_valid = dt_alloc_align_type(uint8_t, (size_t)d->wd * d->ht);
+        if(d->coverage && d->frame_valid)
+          memset(d->coverage, DT_HDR_VALID, (size_t)d->wd * d->ht);
+        else
+        {
+          dt_free_align(d->coverage);
+          dt_free_align(d->frame_valid);
+          d->coverage = d->frame_valid = NULL;
+        }
+      }
     }
     else if(d->aligned_buf)
     {
       if(dt_hdr_alignment_align_frame(d->align, (const float *)ivoid, d->aligned_buf,
-                                      d->wd, d->ht, d->first_filter, d->first_xtrans, NULL))
+                                      d->frame_valid, d->wd, d->ht, d->first_filter,
+                                      d->first_xtrans, NULL))
         in_buf = d->aligned_buf;
+
+      // Intersect regardless of the return value: align_frame() always writes a
+      // complete validity plane, and a FALSE return means an unwarped frame that
+      // is fully valid, which must still be folded in (as a no-op) rather than
+      // skipped -- skipping would be indistinguishable here from never having
+      // run, and the distinction matters if a later frame is warped.
+      if(d->coverage && d->frame_valid)
+      {
+        frame_valid = d->frame_valid;
+        DT_OMP_FOR()
+        for(size_t k = 0; k < (size_t)d->wd * d->ht; k++)
+          if(!d->frame_valid[k]) d->coverage[k] = 0;
+      }
     }
   }
 
@@ -635,6 +678,15 @@ static int _control_merge_hdr_process(dt_imageio_module_data_t *datai,
   for(int y = 0; y < d->ht; y++)
     for(int x = 0; x < d->wd; x++)
     {
+      // Photosites this frame did not actually measure -- the warp pulled them
+      // from outside the sensor and the sampler clamped an edge value in -- are
+      // dropped from THIS frame's contribution only.  Whatever earlier frames
+      // deposited here stays: the canvas keeps its reference-sized extent and
+      // the running `coverage` plane above is what records that the result here
+      // is not backed by every frame.  Zeroing the accumulator instead would
+      // throw away good data and bake a crop in far too early.
+      if(frame_valid && !frame_valid[x + d->wd * y]) continue;
+
       // read unclamped raw value with subtracted black and rescaled
       // to 1.0 saturation.  this is the output of the rawprepare iop
       // (optionally registered onto the reference frame, see in_buf above).
@@ -937,6 +989,8 @@ end:
   free(d.pixels);
   free(d.weight);
   if(d.aligned_buf) dt_free_align(d.aligned_buf);
+  if(d.coverage) dt_free_align(d.coverage);
+  if(d.frame_valid) dt_free_align(d.frame_valid);
   if(d.align) dt_hdr_alignment_free(d.align);
 
   return 0;

@@ -585,11 +585,46 @@ static inline float _sample_bayer_same_color(const float *mosaic, int w, int h,
   return mosaic[(size_t)iy * w + ix];
 }
 
-static void _warp_mosaic_cfa(const float *mosaic, float *out, int width, int height,
+/* Geometric validity of a single destination photosite, given the source
+ * coordinate (sx, sy) its inverse warp mapped to.
+ *
+ * The samplers above clamp (sx, sy) to the source rectangle, because every
+ * destination cell must receive a defined value.  That clamp is what makes the
+ * warp safe, but it is also what hides genuine coverage: an edge sample that was
+ * dragged in from outside is indistinguishable, by value alone, from one that
+ * was really there.  This predicate is evaluated on the UNCLAMPED coordinate and
+ * is the only thing that knows the difference.
+ *
+ * A photosite is valid only when the entire tent window that supports it lies
+ * inside the source.  That is strictly stronger than requiring the center to be
+ * in bounds: a center one pixel from the edge is interpolated from a truncated
+ * window, so its value is a partial-support extrapolation rather than a
+ * measurement.  The cost is a DT_HDR_CFA_TENT_RADIUS-wide (2 px) border of
+ * conservatism on a frame tens of thousands of pixels across, which is the right
+ * trade when the whole point of the plane is that the final crop can be trusted.
+ *
+ * Note this is a purely geometric test and deliberately says nothing about the
+ * X-Trans ring fallback in _sample_cfa_same_color(): that fallback fires when an
+ * in-bounds window happens to carry no photosite of the needed color, which is a
+ * property of the CFA period, not of coverage, and occurs identically under an
+ * identity warp.  Folding it in here would mark pixels invalid that are fully
+ * covered. */
+static inline gboolean _sample_is_inside(double sx, double sy, int w, int h)
+{
+  const int r = DT_HDR_CFA_TENT_RADIUS;
+  return sx >= (double)r && sy >= (double)r
+      && sx <= (double)(w - 1 - r) && sy <= (double)(h - 1 - r);
+}
+
+static void _warp_mosaic_cfa(const float *mosaic, float *out, uint8_t *valid,
+                             int width, int height,
                              uint32_t filters, const uint8_t (*xtrans)[6], const double H[9])
 {
   // Hoist the CFA dispatch out of the per-pixel loop: Bayer uses the period-2
-  // fast path, X-Trans the general same-color sampler.
+  // fast path, X-Trans the general same-color sampler.  Validity rides along in
+  // the same loop -- it needs the source coordinate the sampler was already
+  // given, so computing it here costs one compare-and-store per photosite and
+  // saves a second full-frame pass over the homography.
   if(filters != 9u)
   {
     DT_OMP_FOR(collapse(2))
@@ -601,6 +636,9 @@ static void _warp_mosaic_cfa(const float *mosaic, float *out, int width, int hei
         _h_apply(H, (double)x, (double)y, &sx, &sy);
         out[(size_t)y * width + x] =
             _sample_bayer_same_color(mosaic, width, height, filters, c, sx, sy);
+        if(valid)
+          valid[(size_t)y * width + x] =
+              _sample_is_inside(sx, sy, width, height) ? DT_HDR_VALID : 0;
       }
   }
   else
@@ -614,6 +652,9 @@ static void _warp_mosaic_cfa(const float *mosaic, float *out, int width, int hei
         _h_apply(H, (double)x, (double)y, &sx, &sy);
         out[(size_t)y * width + x] =
             _sample_cfa_same_color(mosaic, width, height, filters, xtrans, c, sx, sy);
+        if(valid)
+          valid[(size_t)y * width + x] =
+              _sample_is_inside(sx, sy, width, height) ? DT_HDR_VALID : 0;
       }
   }
 }
@@ -849,6 +890,7 @@ int dt_hdr_alignment_probe_features(const float *mosaic, int width, int height)
 gboolean dt_hdr_alignment_align_frame(dt_hdr_align_t *a,
                                       const float *mosaic,
                                       float *out,
+                                      uint8_t *valid,
                                       int width,
                                       int height,
                                       uint32_t filters,
@@ -859,6 +901,16 @@ gboolean dt_hdr_alignment_align_frame(dt_hdr_align_t *a,
     *info = (dt_hdr_align_result_t){ .status = DT_HDR_ALIGN_IDENTITY,
                                      .feature_inliers = 0,
                                      .corner_drift = 0.0 };
+
+  // Seed the validity plane fully covered, once, before any branch.  Every path
+  // out of this function that returns FALSE leaves the caller accumulating its
+  // own unwarped `mosaic`, which by definition covers the whole canvas -- so
+  // "fully valid" is the correct answer for all of them, and seeding it here is
+  // what lets the header promise `valid` is always written without every early
+  // return having to remember to say so.  The single path that returns TRUE runs
+  // _warp_mosaic_cfa(), which overwrites every element.
+  if(valid)
+    memset(valid, DT_HDR_VALID, (size_t)width * height);
 
   // Default behavior on any early-out: pass the frame through unchanged so the
   // caller accumulates the unaligned mosaic (current darktable behavior).
@@ -988,7 +1040,7 @@ gboolean dt_hdr_alignment_align_frame(dt_hdr_align_t *a,
     return FALSE;
   }
 
-  _warp_mosaic_cfa(mosaic, out, width, height, filters, xtrans, H_final);
+  _warp_mosaic_cfa(mosaic, out, valid, width, height, filters, xtrans, H_final);
   return TRUE;
 #endif // HAVE_OPENCV
 }
