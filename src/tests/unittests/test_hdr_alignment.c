@@ -339,6 +339,129 @@ static void test_hdr_align_reference_reused_across_frames(void **state)
   free(out);
 }
 
+// The validity plane is documented as ALWAYS fully written, on every return path
+// including the early ones. That promise is what lets the merge job intersect
+// coverage unconditionally instead of tracking which branch align_frame() took,
+// so it is worth testing directly rather than inferring from the warped cases.
+//
+// Poison the buffer first: a writer that simply never touches it would otherwise
+// pass against a zeroed allocation.
+static void test_hdr_validity_written_on_every_path(void **state)
+{
+  (void)state;
+  float *ref = malloc(sizeof(float) * TEST_W * TEST_H);
+  float *out = malloc(sizeof(float) * TEST_W * TEST_H);
+  uint8_t *valid = malloc(TEST_W * TEST_H);
+  assert_non_null(ref);
+  assert_non_null(out);
+  assert_non_null(valid);
+  _make_scene(ref, 1);
+
+  dt_hdr_align_t *a = dt_hdr_alignment_new(NULL);
+  assert_non_null(a);
+  assert_true(dt_hdr_alignment_set_reference(a, ref, TEST_W, TEST_H, TEST_FILTERS, NULL));
+
+  // Aligning the reference to itself is the identity case: sub-pixel motion, so
+  // align_frame() returns FALSE and the caller keeps its own fully-covered
+  // buffer. Every byte must therefore read back as covered.
+  memset(valid, 0x7f, TEST_W * TEST_H);
+  dt_hdr_align_result_t info;
+  dt_hdr_alignment_align_frame(a, ref, out, valid, TEST_W, TEST_H, TEST_FILTERS, NULL, &info);
+  for(size_t k = 0; k < (size_t)TEST_W * TEST_H; k++)
+    assert_int_equal(valid[k], DT_HDR_VALID);
+
+  // Mismatched geometry is one of the early rejections; it must honor the same
+  // contract rather than leaving the caller's buffer poisoned.
+  memset(valid, 0x7f, TEST_W * TEST_H);
+  assert_false(dt_hdr_alignment_align_frame(a, ref, out, valid, TEST_W / 2, TEST_H / 2,
+                                            TEST_FILTERS, NULL, &info));
+  for(size_t k = 0; k < (size_t)(TEST_W / 2) * (TEST_H / 2); k++)
+    assert_int_equal(valid[k], DT_HDR_VALID);
+
+  dt_hdr_alignment_free(a);
+  free(ref);
+  free(out);
+  free(valid);
+}
+
+// Under a known pure translation, the photosites the warp had to pull from
+// outside the sensor must be marked uncovered -- and only those. This is the
+// property the final crop depends on, so it is asserted from both directions:
+// the interior stays covered, and every uncovered photosite is attributable to
+// an edge the translation actually moved past.
+#define TEST_SHIFT_X 9
+#define TEST_SHIFT_Y 6
+static void test_hdr_validity_marks_translated_edges(void **state)
+{
+  (void)state;
+  float *ref = malloc(sizeof(float) * TEST_W * TEST_H);
+  float *mov = malloc(sizeof(float) * TEST_W * TEST_H);
+  float *out = malloc(sizeof(float) * TEST_W * TEST_H);
+  uint8_t *valid = malloc(TEST_W * TEST_H);
+  assert_non_null(ref);
+  assert_non_null(mov);
+  assert_non_null(out);
+  assert_non_null(valid);
+  _make_scene(ref, 1);
+
+  // moving(u) = ref(u - shift): the moving frame is the reference slid by an
+  // integer number of CFA periods, so the mosaic phase is preserved exactly and
+  // any failure is about coverage rather than colour.
+  for(int y = 0; y < TEST_H; y++)
+    for(int x = 0; x < TEST_W; x++)
+    {
+      const int sx = x - TEST_SHIFT_X, sy = y - TEST_SHIFT_Y;
+      mov[y * TEST_W + x] = (sx >= 0 && sy >= 0 && sx < TEST_W && sy < TEST_H)
+                                ? ref[sy * TEST_W + sx]
+                                : 0.0f;
+    }
+
+  dt_hdr_align_t *a = dt_hdr_alignment_new(NULL);
+  assert_non_null(a);
+  assert_true(dt_hdr_alignment_set_reference(a, ref, TEST_W, TEST_H, TEST_FILTERS, NULL));
+
+  memset(valid, 0x7f, TEST_W * TEST_H);
+  dt_hdr_align_result_t info;
+  const gboolean ok =
+      dt_hdr_alignment_align_frame(a, mov, out, valid, TEST_W, TEST_H, TEST_FILTERS, NULL, &info);
+
+  if(!ok)
+  {
+    // No OpenCV, or the warp was rejected as unreliable: the unwarped frame is
+    // what gets accumulated, and it covers everything.
+    for(size_t k = 0; k < (size_t)TEST_W * TEST_H; k++)
+      assert_int_equal(valid[k], DT_HDR_VALID);
+  }
+  else
+  {
+    // The centre is far from every edge the shift could have exposed.
+    assert_int_equal(valid[(TEST_H / 2) * TEST_W + TEST_W / 2], DT_HDR_VALID);
+
+    // A translated frame cannot be fully covered; if it were, the plane would be
+    // reporting the clamp as though it were real data.
+    size_t n_invalid = 0;
+    for(size_t k = 0; k < (size_t)TEST_W * TEST_H; k++)
+      if(!valid[k]) n_invalid++;
+    assert_true(n_invalid > 0);
+
+    // Every uncovered photosite must lie in a border band the shift can explain.
+    // The slack covers the 2 px tent support plus a little estimator wobble; the
+    // point is that uncovered pixels are confined to the edges, not scattered
+    // through the interior where they would signal a phase or indexing bug.
+    const int bx = TEST_SHIFT_X + 4, by = TEST_SHIFT_Y + 4;
+    for(int y = 0; y < TEST_H; y++)
+      for(int x = 0; x < TEST_W; x++)
+        if(!valid[y * TEST_W + x])
+          assert_true(x < bx || x >= TEST_W - bx || y < by || y >= TEST_H - by);
+  }
+
+  dt_hdr_alignment_free(a);
+  free(ref);
+  free(mov);
+  free(out);
+  free(valid);
+}
+
 int main(int argc, char *argv[])
 {
   (void)argc;
@@ -348,6 +471,8 @@ int main(int argc, char *argv[])
     cmocka_unit_test(test_hdr_align_cfa_modulated),
     cmocka_unit_test(test_hdr_align_reference_reused_across_frames),
     cmocka_unit_test(test_hdr_probe_ranks_richness),
+    cmocka_unit_test(test_hdr_validity_written_on_every_path),
+    cmocka_unit_test(test_hdr_validity_marks_translated_edges),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }
