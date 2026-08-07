@@ -1685,6 +1685,20 @@ static void _distort_mask_lf(dt_iop_module_t *self,
       // take green channel distortion also for alpha channel
       const float pi0 = bufptr[2] - roi_in->x;
       const float pi1 = bufptr[3] - roi_in->y;
+
+      // Outside the source is not "whatever the nearest edge said". The
+      // interpolator clamps out-of-range coordinates, which for image data is
+      // the right thing -- every output pixel needs a colour -- but for a mask
+      // it manufactures coverage that was never there, smearing the edge value
+      // across the region correction pulled in from beyond the frame. A mask
+      // exists to say where there is no data, so say it.
+      if(pi0 < 0.0f || pi1 < 0.0f
+         || pi0 > (float)(roi_in->width - 1) || pi1 > (float)(roi_in->height - 1))
+      {
+        *_out = 0.0f;
+        continue;
+      }
+
       *_out = CLIP(dt_interpolation_compute_sample(interpolation, in,
                                                    pi0, pi1,
                                                    roi_in->width, roi_in->height, 1, roi_in->width));
@@ -2765,8 +2779,19 @@ static void _distort_mask_md(dt_iop_module_t *self,
       const float dr =
         _interpolate_linear_spline(d->knots_dist, d->cor_rgb[1],
                                    d->nc, r*dt_fast_hypotf(cx, cy));
-      const float xs = CLAMP(dr*cx + w2 - roi_in->x, 0.0f, limw);
-      const float ys = CLAMP(dr*cy + h2 - roi_in->y, 0.0f, limh);
+      const float xs = dr*cx + w2 - roi_in->x;
+      const float ys = dr*cy + h2 - roi_in->y;
+
+      // Same reasoning as the Lensfun path above: the CLAMP that used to sit on
+      // these two coordinates is correct for pixels and wrong for a mask. It
+      // reports the nearest edge sample for every coordinate correction dragged
+      // in from outside the frame, which reads as coverage that does not exist.
+      if(xs < 0.0f || ys < 0.0f || xs > limw || ys > limh)
+      {
+        out[y * roi_out->width + x] = 0.0f;
+        continue;
+      }
+
       out[y * roi_out->width + x] = CLIP(dt_interpolation_compute_sample(interpolation, in,
                                                                          xs, ys,
                                                                          roi_in->width, roi_in->height, 1, roi_in->width));
