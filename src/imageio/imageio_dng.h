@@ -48,36 +48,77 @@ typedef struct dt_imageio_dng_preview_t
   int            height;   // declared image height
 } dt_imageio_dng_preview_t;
 
+// Sensor geometry for the float DNG writer.
+//
+// The merge accumulates the ACTIVE area only (rawprepare's output), but a DNG
+// that wants the same lens correction as its source has to describe the same
+// sensor the source described: the embedded Sony/DNG correction models are
+// expressed relative to the full sensor, so an active-area-only file silently
+// applies them against the wrong reference frame. The writer therefore
+// reconstructs the full canvas and places the active mosaic at (active_x,
+// active_y), exactly where the raw decoder found it.
+typedef struct dt_imageio_dng_geometry_t
+{
+  int full_width, full_height;      // full sensor canvas written to the file
+  int active_x, active_y;           // active-area origin within that canvas
+  int active_width, active_height;  // dimensions of the supplied mosaic
+
+  // Source-DNG passthrough. When set, these are copied verbatim rather than
+  // derived, per the plan's "preserve exactly" rule for DNG sources.
+  //
+  // UNTESTED STUB: there is no Pixel 8 Pro (or any other source-DNG) fixture on
+  // this machine, so nothing here has ever been exercised against a real file.
+  // It is deliberately left as a marked stub rather than plausible-looking code:
+  // callers must not set have_default_crop until a source-DNG fixture exists and
+  // the round-trip is verified. See docs/aligned-raw-hdr-merge-plan.md D3b.
+  gboolean have_default_crop;
+  double default_crop_origin[2];
+  double default_crop_size[2];
+  double default_scale[2];
+} dt_imageio_dng_geometry_t;
+
+// One call's worth of "what to write" for the float DNG writer.
+typedef struct dt_imageio_dng_write_request_t
+{
+  const char *filename;  // output path (UTF-8)
+  const float *pixel;    // active-area float CFA, active_width*active_height, row-major
+
+  dt_imageio_dng_geometry_t geo;
+
+  // CFA description in FULL-SENSOR phase, NOT the crop-relative phase the old
+  // single-IFD writer wanted. Because the mosaic is replaced onto the full
+  // canvas at its original offset, the pattern that describes it is the sensor's
+  // own, unshifted. Passing a crop-adjusted pattern here inverts the colours on
+  // any sensor whose crop origin is odd.
+  uint32_t filter;             // dcraw 2x2 CFA filters word, or 9u for X-Trans
+  const uint8_t (*xtrans)[6];  // X-Trans 6x6 pattern (used iff filter == 9u)
+
+  float whitelevel;                     // pre-normalized white level (1.0f for HDR)
+  const float *wb_coeffs;               // camera-RGB raw-to-white multipliers (3)
+  const float (*adobe_XYZ_to_CAM)[3];   // XYZ->cameraRGB (4x3, first 3 rows used)
+
+  const void *exif;  // optional Exif blob to embed (NULL = skip)
+  int exif_len;
+
+  // Optional coverage plane, active-area sized and active-area aligned, as
+  // produced by the merge (DT_HDR_VALID / 0). Written as a DNG transparency-mask
+  // SubIFD at full-sensor dimensions, zero outside the active area. NULL to omit
+  // the mask entirely, which is what makes this writer a drop-in for callers
+  // that have no coverage to report.
+  const uint8_t *coverage;
+} dt_imageio_dng_write_request_t;
+
 // @brief Write a 32-bit float CFA DNG (Bayer or X-Trans).
 //
-// Used by HDR merge: pixel data is float pre-normalized to
-// [0, whitelevel], so values may exceed any single sensor's white
-// point. The writer doesn't emit BlackLevel or ACTIVEAREA — the
-// importer assumes black=0 and the buffer is at the dimensions you
-// want displayed.
+// Used by HDR merge: pixel data is float pre-normalized to [0, whitelevel], so
+// values may exceed any single sensor's white point. BlackLevel is declared zero
+// because rawprepare has already normalized the data, and the optical margins of
+// the reconstructed canvas are zero for the same reason.
 //
-// @param filename output path (UTF-8)
-// @param pixel    float CFA, wd*ht samples, row-major
-// @param wd       image width in pixels
-// @param ht       image height in pixels
-// @param exif     optional Exif blob to embed (NULL = skip)
-// @param exif_len size of @p exif in bytes
-// @param filter   dcraw 2x2 CFA filters word, or 9u for X-Trans
-// @param xtrans   X-Trans 6x6 pattern (used iff filter == 9u)
-// @param whitelevel pre-normalized white level (typically 1.0f for HDR)
-// @param wb_coeffs camera-RGB raw-to-white multipliers
-// @param adobe_XYZ_to_CAM XYZ->cameraRGB matrix (4x3, only first 3 rows used)
-void dt_imageio_dng_write_float(const char *filename,
-                                const float *pixel,
-                                int wd,
-                                int ht,
-                                void *exif,
-                                int exif_len,
-                                uint32_t filter,
-                                const uint8_t xtrans[6][6],
-                                float whitelevel,
-                                const dt_aligned_pixel_t wb_coeffs,
-                                const float adobe_XYZ_to_CAM[4][3]);
+// Returns TRUE on success. On any failure the partial output is closed and
+// DELETED rather than left behind: a truncated DNG that still opens is worse
+// than no DNG, because it imports and then misbehaves far from the cause.
+gboolean dt_imageio_dng_write_float(const dt_imageio_dng_write_request_t *req);
 
 // @brief Write a Bayer CFA mosaic as a DNG file.
 //

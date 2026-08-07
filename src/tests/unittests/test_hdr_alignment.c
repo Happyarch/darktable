@@ -143,7 +143,7 @@ static void test_hdr_align_reduces_misalignment(void **state)
 
   dt_hdr_align_result_t info;
   const gboolean ok =
-      dt_hdr_alignment_align_frame(a, mov, out, TEST_W, TEST_H, TEST_FILTERS, NULL, &info);
+      dt_hdr_alignment_align_frame(a, mov, out, NULL, TEST_W, TEST_H, TEST_FILTERS, NULL, &info);
 
   if(info.status == DT_HDR_ALIGN_DISABLED)
   {
@@ -228,7 +228,7 @@ static void test_hdr_align_cfa_modulated(void **state)
 
   dt_hdr_align_result_t info;
   const gboolean ok =
-      dt_hdr_alignment_align_frame(a, mov, out, TEST_W, TEST_H, TEST_FILTERS, NULL, &info);
+      dt_hdr_alignment_align_frame(a, mov, out, NULL, TEST_W, TEST_H, TEST_FILTERS, NULL, &info);
 
   if(info.status == DT_HDR_ALIGN_DISABLED)
   {
@@ -312,7 +312,7 @@ static void test_hdr_align_reference_reused_across_frames(void **state)
 
     dt_hdr_align_result_t info;
     const gboolean ok =
-        dt_hdr_alignment_align_frame(a, mov, out, TEST_W, TEST_H, TEST_FILTERS, NULL, &info);
+        dt_hdr_alignment_align_frame(a, mov, out, NULL, TEST_W, TEST_H, TEST_FILTERS, NULL, &info);
 
     if(info.status == DT_HDR_ALIGN_DISABLED)
     {

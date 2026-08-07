@@ -440,6 +440,18 @@ typedef struct dt_control_merge_hdr_t
   uint8_t *coverage;     // wd*ht, DT_HDR_VALID or 0
   uint8_t *frame_valid;  // wd*ht scratch, one moving frame's validity plane
 
+  // Source sensor geometry, captured from the reference frame so the merged DNG
+  // can describe the same sensor its source described. The merge itself only
+  // ever touches the active area (wd x ht); these say where that area sat.
+  int crop_x, crop_y;             // active-area origin within the full sensor
+  int full_wd, full_ht;           // full sensor dimensions
+  // CFA layout in FULL-SENSOR phase. Distinct from first_filter/first_xtrans
+  // above, which are deliberately shifted to the crop origin for the legacy
+  // active-area-only DNG. Writing the crop-shifted pattern against a full-sensor
+  // canvas would swap the colour channels on any sensor with an odd crop origin.
+  uint32_t sensor_filter;
+  uint8_t sensor_xtrans[6][6];
+
   // auto-reference pre-pass: pick the richest-feature frame as the reference.
   gboolean probe_mode;          // set during the feature-probe pre-pass
   int probe_best_count;         // best SIFT feature count seen so far
@@ -547,6 +559,19 @@ static int _control_merge_hdr_process(dt_imageio_module_data_t *datai,
     for(int j=0;j<6;j++)
       for(int i = 0; i < 6; i++)
         d->first_xtrans[j][i] = FCxtrans(j, i, &roi, image.buf_dsc.xtrans);
+
+    // Full-sensor geometry and CFA phase, for the DNG writer. image.width /
+    // image.height are the decoded full sensor; crop_x/crop_y come straight from
+    // rawspeed and are not touched by rawprepare, so together with the active
+    // dimensions below they place the merged mosaic back where it came from.
+    d->crop_x = image.crop_x;
+    d->crop_y = image.crop_y;
+    d->full_wd = image.width;
+    d->full_ht = image.height;
+    d->sensor_filter = image.buf_dsc.filters;
+    for(int j = 0; j < 6; j++)
+      for(int i = 0; i < 6; i++)
+        d->sensor_xtrans[j][i] = image.buf_dsc.xtrans[j][i];
 
     d->pixels = calloc((size_t)datai->width * datai->height, sizeof(float));
     d->weight = calloc((size_t)datai->width * datai->height, sizeof(float));
@@ -953,18 +978,52 @@ static int32_t _control_merge_hdr_job_run(dt_job_t *job)
   for(int seq = 1; g_file_test(pathname, G_FILE_TEST_EXISTS); seq++)
     snprintf(c, free_space, "-hdr_%02d.dng", seq);
 
-  dt_imageio_dng_write_float(pathname,
-                             d.pixels,
-                             d.wd,
-                             d.ht,
-                             exif,
-                             exif_len,
-                             d.first_filter,
-                             (const uint8_t (*)[6])d.first_xtrans,
-                             1.0f,
-                             (const float (*))d.wb_coeffs,
-                             d.adobe_XYZ_to_CAM);
+  // Fall back to an active-area-only canvas if the decoder gave us geometry that
+  // does not contain the active area. That should not happen, but the writer
+  // refuses insane geometry outright, and losing the sensor margin is a far
+  // better failure than losing the merge.
+  dt_imageio_dng_write_request_t req = { 0 };
+  req.filename = pathname;
+  req.pixel = d.pixels;
+  req.geo.active_width = d.wd;
+  req.geo.active_height = d.ht;
+  if(d.full_wd >= d.crop_x + d.wd && d.full_ht >= d.crop_y + d.ht
+     && d.crop_x >= 0 && d.crop_y >= 0)
+  {
+    req.geo.full_width = d.full_wd;
+    req.geo.full_height = d.full_ht;
+    req.geo.active_x = d.crop_x;
+    req.geo.active_y = d.crop_y;
+    req.filter = d.sensor_filter;
+    req.xtrans = (const uint8_t (*)[6])d.sensor_xtrans;
+  }
+  else
+  {
+    dt_print(DT_DEBUG_ALWAYS,
+             "[hdr merge] sensor geometry %dx%d does not contain active area "
+             "%dx%d+%d+%d; writing active area only",
+             d.full_wd, d.full_ht, d.wd, d.ht, d.crop_x, d.crop_y);
+    req.geo.full_width = d.wd;
+    req.geo.full_height = d.ht;
+    // The active area now IS the canvas, so the crop-shifted CFA phase is again
+    // the correct description of it.
+    req.filter = d.first_filter;
+    req.xtrans = (const uint8_t (*)[6])d.first_xtrans;
+  }
+  req.whitelevel = 1.0f;
+  req.wb_coeffs = d.wb_coeffs;
+  req.adobe_XYZ_to_CAM = d.adobe_XYZ_to_CAM;
+  req.exif = exif;
+  req.exif_len = exif_len;
+  req.coverage = d.coverage;
+
+  const gboolean wrote = dt_imageio_dng_write_float(&req);
   free(exif);
+  if(!wrote)
+  {
+    dt_control_log(_("HDR merge aborted: could not write the merged DNG"));
+    goto end;
+  }
 
   dt_control_job_set_progress(job, 1.0);
 
