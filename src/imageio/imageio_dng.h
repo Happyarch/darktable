@@ -195,6 +195,26 @@ int dt_imageio_dng_write_linear(const char *filename,
                                 int exif_len,
                                 const dt_imageio_dng_preview_t *preview);
 
+// @brief Read the DNG transparency mask (coverage plane) from an HDR merge DNG.
+//
+// Locates the SubIFD whose NewSubFileType has the transparency bit set,
+// validates that it is an 8-bit single-sample image, and returns the portion
+// covering the file's ActiveArea -- i.e. the mask expressed in the same
+// coordinates as the post-rawprepare buffer, so callers never have to reason
+// about the sensor margin.
+//
+// Returns a dt_alloc_align'd buffer of (*width * *height) bytes that the caller
+// frees with dt_free_align(), or NULL if the file has no valid mask. NULL is the
+// ordinary answer for every DNG that is not a coverage-carrying HDR merge, so it
+// is not by itself an error.
+//
+// @param filename source path (UTF-8)
+// @param width    out: mask width  (the file's active-area width)
+// @param height   out: mask height (the file's active-area height)
+uint8_t *dt_imageio_dng_read_transparency_mask(const char *filename,
+                                               int *width,
+                                               int *height);
+
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent

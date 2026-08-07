@@ -1015,6 +1015,127 @@ gboolean dt_imageio_dng_write_float(const dt_imageio_dng_write_request_t *req)
   return TRUE;
 }
 
+// Read the coverage plane back out of an HDR merge DNG.
+//
+// Returning NULL is the ordinary answer for any DNG that is not a
+// coverage-carrying merge, so every failure path here is quiet by default --
+// this gets called speculatively on files that were never expected to have a
+// mask, and logging each one would be noise rather than diagnosis.
+uint8_t *dt_imageio_dng_read_transparency_mask(const char *filename,
+                                               int *width,
+                                               int *height)
+{
+  if(!filename || !width || !height) return NULL;
+  *width = 0;
+  *height = 0;
+
+  _install_dng_tiff_handlers();
+  TIFF *tif = TIFFOpen(filename, "r");
+  if(!tif) return NULL;
+
+  // The active area bounds what the rest of darktable ever sees: rawprepare hands
+  // the pipeline the active rectangle, so a mask covering the whole sensor canvas
+  // would be offset from every buffer it is compared against. Default to the full
+  // image when the tag is absent, which is the same thing for an active-area
+  // canvas (what the merge writes today) and still correct for a full-sensor one.
+  uint32_t aa[4] = { 0, 0, 0, 0 };
+  uint32_t *aa_p = NULL;
+  gboolean have_aa = FALSE;
+  if(TIFFGetField(tif, TIFFTAG_ACTIVEAREA, &aa_p) && aa_p)
+  {
+    for(int i = 0; i < 4; i++) aa[i] = aa_p[i];
+    have_aa = TRUE;
+  }
+
+  // Walk the SubIFDs looking for the transparency mask. Deliberately keyed on
+  // NewSubFileType rather than position or photometric: that bit is what the DNG
+  // spec makes authoritative, and it is the same bit rawspeed uses to know this
+  // IFD is not the raw payload.
+  uint16_t n_sub = 0;
+  toff_t *sub_offsets = NULL;
+  if(!TIFFGetField(tif, TIFFTAG_SUBIFD, &n_sub, &sub_offsets) || n_sub == 0 || !sub_offsets)
+  {
+    TIFFClose(tif);
+    return NULL;
+  }
+
+  // Copy the offsets: libtiff owns that array and invalidates it on directory
+  // change, which is exactly what TIFFSetSubDirectory() below does.
+  toff_t *offsets = g_malloc_n(n_sub, sizeof(toff_t));
+  if(!offsets)
+  {
+    TIFFClose(tif);
+    return NULL;
+  }
+  memcpy(offsets, sub_offsets, (size_t)n_sub * sizeof(toff_t));
+
+  uint8_t *mask = NULL;
+  for(uint16_t s = 0; s < n_sub && !mask; s++)
+  {
+    if(!TIFFSetSubDirectory(tif, offsets[s])) continue;
+
+    uint32_t subfile = 0;
+    if(!TIFFGetField(tif, TIFFTAG_SUBFILETYPE, &subfile)) continue;
+    if(!(subfile & FILETYPE_MASK)) continue;
+
+    uint32_t mw = 0, mh = 0;
+    uint16_t bps = 0, spp = 0;
+    TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &mw);
+    TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &mh);
+    TIFFGetFieldDefaulted(tif, TIFFTAG_BITSPERSAMPLE, &bps);
+    TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLESPERPIXEL, &spp);
+    if(mw == 0 || mh == 0 || bps != 8 || spp != 1) continue;
+
+    // Clamp the requested window to what the mask actually contains rather than
+    // trusting ActiveArea against a differently-sized mask; a malformed pair of
+    // tags should yield a smaller mask, never an out-of-bounds read.
+    uint32_t x0 = 0, y0 = 0, x1 = mw, y1 = mh;
+    if(have_aa)
+    {
+      y0 = MIN(aa[0], mh);
+      x0 = MIN(aa[1], mw);
+      y1 = MIN(aa[2], mh);
+      x1 = MIN(aa[3], mw);
+    }
+    if(x1 <= x0 || y1 <= y0) continue;
+
+    const uint32_t out_w = x1 - x0;
+    const uint32_t out_h = y1 - y0;
+
+    if((uint64_t)TIFFScanlineSize(tif) < (uint64_t)mw) continue;
+
+    uint8_t *row = dt_alloc_align_uint8((size_t)TIFFScanlineSize(tif));
+    uint8_t *out = dt_alloc_align_uint8((size_t)out_w * out_h);
+    if(!row || !out)
+    {
+      dt_free_align(row);
+      dt_free_align(out);
+      break;
+    }
+
+    gboolean ok = TRUE;
+    for(uint32_t y = y0; y < y1 && ok; y++)
+    {
+      if(TIFFReadScanline(tif, row, y, 0) < 0) ok = FALSE;
+      else memcpy(out + (size_t)(y - y0) * out_w, row + x0, out_w);
+    }
+    dt_free_align(row);
+
+    if(ok)
+    {
+      mask = out;
+      *width = (int)out_w;
+      *height = (int)out_h;
+    }
+    else
+      dt_free_align(out);
+  }
+
+  g_free(offsets);
+  TIFFClose(tif);
+  return mask;
+}
+
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
