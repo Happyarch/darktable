@@ -3525,6 +3525,7 @@ static const float *_walk_distort_masks(dt_dev_pixelpipe_t *pipe,
                                         GList *start_iter,
                                         const float *start_data,
                                         const dt_iop_module_t *target_module,
+                                        const gboolean exclusive,
                                         dt_dev_pixelpipe_iop_t *source_piece,
                                         const dt_mask_id_t raster_mask_id,
                                         dt_iop_roi_t **final_roi)
@@ -3535,6 +3536,14 @@ static const float *_walk_distort_masks(dt_dev_pixelpipe_t *pipe,
   for(GList *iter = start_iter; iter; iter = g_list_next(iter))
   {
     dt_dev_pixelpipe_iop_t *it_piece = iter->data;
+
+    // `exclusive` stops before the target rather than after it, delivering the
+    // mask in the geometry the target module READS. The crop module needs that:
+    // it is asking "where may I crop", so distorting the mask by crop's own
+    // current crop first would answer a question about its own output.
+    if(exclusive && target_module && it_piece->module == target_module)
+      break;
+
     if(!_skip_piece_on_tags(it_piece))
     {
       if(it_piece->module->distort_mask && !_empty_finalscale(it_piece))
@@ -3750,7 +3759,7 @@ float *dt_dev_get_raster_mask(dt_dev_pixelpipe_iop_t *piece,
 
       // walk forward using ping-pong buffers
       const float *inmask = _walk_distort_masks(piece->pipe, start_iter, start_data,
-                                                target_module, source_piece,
+                                                target_module, FALSE, source_piece,
                                                 raster_mask_id, &final_roi);
       if(!inmask) goto failure;
 
@@ -3804,6 +3813,7 @@ float *dt_dev_transform_image_raster(dt_dev_pixelpipe_iop_t *piece,
                                      const int mask_width,
                                      const int mask_height,
                                      const dt_iop_module_t *target_module,
+                                     const gboolean exclusive,
                                      dt_iop_roi_t *out_roi)
 {
   if(!piece || !piece->pipe || !mask || mask_width <= 0 || mask_height <= 0 || !out_roi)
@@ -3857,7 +3867,7 @@ float *dt_dev_transform_image_raster(dt_dev_pixelpipe_iop_t *piece,
   // No source module, so no per-piece caching: the cache is keyed on a source
   // piece this raster does not have. The caller caches on its own identity.
   const float *result = _walk_distort_masks(piece->pipe, first, start,
-                                            target_module, NULL,
+                                            target_module, exclusive, NULL,
                                             NO_MASKID, &final_roi);
   if(!result)
   {

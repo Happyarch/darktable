@@ -17,11 +17,13 @@
 */
 
 #include "bauhaus/bauhaus.h"
+#include "common/coverage_bounds.h"
 #include "common/debug.h"
 #include "common/imagebuf.h"
 #include "common/interpolation.h"
 #include "common/math.h"
 #include "common/opencl.h"
+#include "imageio/imageio_dng.h"
 #include "control/conf.h"
 #include "control/control.h"
 #include "develop/develop.h"
@@ -100,6 +102,19 @@ typedef struct dt_iop_crop_gui_data_t
   /* maximum clip box */
   float clip_max_x, clip_max_y, clip_max_w, clip_max_h;
   dt_hash_t clip_max_pipe_hash;
+
+  /* HDR merge coverage safety rectangle.
+     Transient by design: it is derived from the image's coverage mask and the
+     current geometric settings, so it must never be serialized into history --
+     a stored crop would silently stop tracking the lens correction it was
+     computed against, and would then be wrong in exactly the cases this feature
+     exists for. Recomputed whenever the pipe hash moves. */
+  uint8_t *cov_mask;             // image-resolution coverage plane, or NULL
+  int cov_mask_w, cov_mask_h;
+  gboolean cov_mask_probed;      // we have already tried to load it (NULL = none)
+  gboolean cov_valid;            // cov_* below hold a usable rectangle
+  float cov_x, cov_y, cov_w, cov_h;  // fractions of the processed buffer
+  dt_hash_t cov_pipe_hash;
 
   _grab_region_t cropping;
   gboolean shift_hold;
@@ -404,6 +419,82 @@ static void _commit_box(dt_iop_module_t *self,
   }
 }
 
+/* HDR merge coverage: narrow the maximum clip to the region every bracket frame
+   actually measured.
+ *
+ * The mask is read once from the merged DNG, then re-transformed through the
+ * pipe whenever the pipe hash moves -- which is what makes it track the lens
+ * correction. Changing lens profile, correction method, focal length or
+ * distortion changes the pipe hash, so the safety rectangle follows without
+ * needing to enumerate those settings here.
+ *
+ * Returns TRUE if g->cov_* now holds a usable rectangle. */
+static gboolean _set_coverage_clip(dt_iop_module_t *self)
+{
+  dt_iop_crop_gui_data_t *g = self->gui_data;
+  if(!g) return FALSE;
+
+  // Only a merged HDR carries a coverage mask; every other image answers NULL
+  // once and is never probed again.
+  if(!g->cov_mask_probed)
+  {
+    g->cov_mask_probed = TRUE;
+    const dt_image_t *img = &self->dev->image_storage;
+    if(img->flags & DT_IMAGE_HDR)
+    {
+      char pathname[PATH_MAX] = { 0 };
+      gboolean from_cache = TRUE;
+      dt_image_full_path(img->id, pathname, sizeof(pathname), &from_cache);
+      g->cov_mask = dt_imageio_dng_read_transparency_mask(pathname,
+                                                          &g->cov_mask_w,
+                                                          &g->cov_mask_h);
+      if(g->cov_mask)
+        dt_print(DT_DEBUG_PIPE, "[crop] HDR coverage mask %ix%i loaded from `%s'",
+                 g->cov_mask_w, g->cov_mask_h, pathname);
+    }
+  }
+  if(!g->cov_mask) return FALSE;
+
+  if(g->cov_pipe_hash == self->dev->preview_pipe->backbuf_hash) return g->cov_valid;
+  if(self->dev->preview_pipe->status != DT_DEV_PIXELPIPE_VALID) return g->cov_valid;
+
+  dt_dev_pixelpipe_t *fpipe = self->dev->full.pipe;
+  dt_dev_pixelpipe_iop_t *piece =
+    (dt_dev_pixelpipe_iop_t *)dt_dev_distort_get_iop_pipe(self->dev, fpipe, self);
+  if(!piece) return g->cov_valid;
+
+  // Exclusive: we want the mask as crop READS it, not as crop would leave it.
+  dt_iop_roi_t roi = { 0 };
+  float *mask = dt_dev_transform_image_raster(piece, g->cov_mask,
+                                              g->cov_mask_w, g->cov_mask_h,
+                                              self, TRUE, &roi);
+  if(!mask) return g->cov_valid;
+
+  // Threshold just below 1.0, not at some tolerant fraction: resampling and
+  // geometric distortion both produce partially-covered samples, and a pixel
+  // that is only mostly covered is one the bracket did not fully measure.
+  dt_coverage_rect_t r;
+  const gboolean ok = dt_coverage_largest_rect(mask, roi.width, roi.height,
+                                               1.0f - 1e-6f, &r);
+  dt_free_align(mask);
+
+  g->cov_valid = FALSE;
+  if(ok && roi.width > 0 && roi.height > 0)
+  {
+    g->cov_x = (float)r.x / (float)roi.width;
+    g->cov_y = (float)r.y / (float)roi.height;
+    g->cov_w = (float)(r.x + r.width) / (float)roi.width;
+    g->cov_h = (float)(r.y + r.height) / (float)roi.height;
+    g->cov_valid = TRUE;
+    dt_print(DT_DEBUG_PIPE,
+             "[crop] HDR coverage rectangle %ix%i+%i+%i of %ix%i",
+             r.width, r.height, r.x, r.y, roi.width, roi.height);
+  }
+
+  g->cov_pipe_hash = self->dev->preview_pipe->backbuf_hash;
+  return g->cov_valid;
+}
+
 static gboolean _set_max_clip(dt_iop_module_t *self)
 {
   dt_iop_crop_gui_data_t *g = self->gui_data;
@@ -430,6 +521,25 @@ static gboolean _set_max_clip(dt_iop_module_t *self)
   g->clip_max_y = MAX(points[1] / ht, 0.0f);
   g->clip_max_w = MIN((points[2] - points[0]) / wd, 1.0f);
   g->clip_max_h = MIN((points[3] - points[1]) / ht, 1.0f);
+
+  // Intersect with the HDR coverage rectangle. This narrows what the user can
+  // reach rather than moving their crop: an existing crop already inside the
+  // covered region is untouched, and one that strayed outside is pulled back to
+  // data that actually exists.
+  if(_set_coverage_clip(self))
+  {
+    const float cx = MAX(g->clip_max_x, g->cov_x);
+    const float cy = MAX(g->clip_max_y, g->cov_y);
+    const float cw = MIN(g->clip_max_x + g->clip_max_w, g->cov_w);
+    const float ch = MIN(g->clip_max_y + g->clip_max_h, g->cov_h);
+    if(cw > cx && ch > cy)
+    {
+      g->clip_max_x = cx;
+      g->clip_max_y = cy;
+      g->clip_max_w = cw - cx;
+      g->clip_max_h = ch - cy;
+    }
+  }
 
   // if clipping values are not null, this is undistorted values...
   g->clip_x = MAX(points[4] / wd, g->clip_max_x);
@@ -1463,6 +1573,10 @@ void gui_cleanup(dt_iop_module_t *self)
   dt_iop_crop_gui_data_t *g = self->gui_data;
   g_list_free_full(g->aspect_list, _aspect_free);
   g->aspect_list = NULL;
+  dt_free_align(g->cov_mask);
+  g->cov_mask = NULL;
+  g->cov_mask_probed = FALSE;
+  g->cov_valid = FALSE;
 }
 
 static _grab_region_t _gui_get_grab(float pzx,

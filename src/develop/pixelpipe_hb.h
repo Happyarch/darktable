@@ -443,6 +443,11 @@ float *dt_dev_get_raster_mask(dt_dev_pixelpipe_iop_t *piece,
    destination sample that drew on even one uncovered photosite lands under the
    threshold and is treated as uncovered.
 
+   @p exclusive stops before @p target_module instead of after it, giving the mask
+   in the geometry that module READS rather than writes. The crop module wants
+   that: it is asking where it may crop, so applying its own current crop to the
+   mask first would answer a question about its own output.
+
    Returns a newly allocated float mask that the caller frees with dt_free_align(),
    with @p out_roi set to its geometry, or NULL on failure. */
 float *dt_dev_transform_image_raster(struct dt_dev_pixelpipe_iop_t *piece,
@@ -450,6 +455,7 @@ float *dt_dev_transform_image_raster(struct dt_dev_pixelpipe_iop_t *piece,
                                      const int mask_width,
                                      const int mask_height,
                                      const struct dt_iop_module_t *target_module,
+                                     const gboolean exclusive,
                                      dt_iop_roi_t *out_roi);
 
 // some helper functions related to the details mask interface
