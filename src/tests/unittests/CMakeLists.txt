@@ -25,6 +25,16 @@ if(WIN32)
     _copy_required_library(test_hdr_alignment lib_darktable)
 endif(WIN32)
 
+# Largest-covered-rectangle search for the HDR coverage crop. Checked against a
+# brute-force oracle, so it needs nothing from the pixelpipe or the GUI.
+add_cmocka_test(test_coverage_bounds
+                SOURCES test_coverage_bounds.c
+                LINK_LIBRARIES lib_darktable cmocka)
+
+if(WIN32)
+    _copy_required_library(test_coverage_bounds lib_darktable)
+endif(WIN32)
+
 # White-box tests for the internal (static) helpers of the HDR alignment code.
 # Following test_filmicrgb.c, the .c is #included directly for static access;
 # lib_darktable supplies what it links against (OpenCV seam, glib, ...).
