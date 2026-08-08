@@ -68,8 +68,8 @@ typedef struct dt_coverage_rect_t
 /* Find the largest all-covered axis-aligned rectangle in `mask`.
  *
  * A pixel counts as covered when its value is >= `threshold`. The caller picks
- * the threshold; the HDR crop uses just below 1.0 so that any pixel which was
- * only partially covered after resampling and geometric distortion is excluded.
+ * it; the HDR crop passes DT_COVERAGE_THRESHOLD, whose value and reasoning are
+ * documented above.
  *
  * Equal-area rectangles are resolved by topmost, then leftmost, so the result is
  * deterministic -- the same mask must not yield a different crop between the

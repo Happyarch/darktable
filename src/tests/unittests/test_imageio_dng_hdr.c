@@ -43,7 +43,7 @@
 #include <tiffio.h>
 
 #include "common/darktable.h"      // dt_free_align
-#include "common/hdr_alignment.h"  // DT_HDR_VALID: the writer and the aligner must agree on it
+#include "common/hdr_alignment.h"  // DT_HDR_VALID
 #include "imageio/imageio_dng.h"
 
 #ifdef _WIN32

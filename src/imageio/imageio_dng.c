@@ -1053,7 +1053,9 @@ uint8_t *dt_imageio_dng_read_transparency_mask(const char *filename,
   // IFD is not the raw payload.
   uint16_t n_sub = 0;
   toff_t *sub_offsets = NULL;
-  if(!TIFFGetField(tif, TIFFTAG_SUBIFD, &n_sub, &sub_offsets) || n_sub == 0 || !sub_offsets)
+  if(!TIFFGetField(tif, TIFFTAG_SUBIFD, &n_sub, &sub_offsets)
+     || n_sub == 0
+     || !sub_offsets)
   {
     TIFFClose(tif);
     return NULL;

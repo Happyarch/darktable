@@ -3576,32 +3576,6 @@ static const float *_walk_distort_masks(dt_dev_pixelpipe_t *pipe,
 
         it_piece->module->distort_mask(it_piece->module, it_piece, inmask, out, roi, roo);
 
-        // Per-stage coverage accounting. A mask can survive this walk with the
-        // right DIMENSIONS and still be wrecked in content, which is invisible
-        // from the outside -- so report how much of it is still covered after
-        // each module, and where the surviving rows are. The stage that eats
-        // the coverage is then obvious instead of inferred.
-        if(darktable.unmuted & DT_DEBUG_MASKS)
-        {
-          // Report at several thresholds, not one. A single figure hides the
-          // failure that actually bit here: a mask can be 99.9% covered at a
-          // loose threshold and nearly empty at a strict one, because each
-          // resample nudges the solid interior off exactly 1.0. Seeing the
-          // populations side by side is what makes the right cut-off obvious.
-          static const float thr[] = { 0.5f, 0.9f, 0.99f, 0.999f, 1.0f - 1e-6f };
-          size_t cov[5] = { 0, 0, 0, 0, 0 };
-          const size_t n = (size_t)roo->width * roo->height;
-          for(size_t k = 0; k < n; k++)
-            for(int t = 0; t < 5; t++)
-              if(out[k] >= thr[t]) cov[t]++;
-          dt_print_pipe(DT_DEBUG_MASKS, "mask coverage", pipe, it_piece->module,
-                        DT_DEVICE_NONE, roi, roo,
-                        ">=.5 %.2f%%  >=.9 %.2f%%  >=.99 %.2f%%  >=.999 %.2f%%  >=1-1e-6 %.2f%%",
-                        100.0 * cov[0] / (double)n, 100.0 * cov[1] / (double)n,
-                        100.0 * cov[2] / (double)n, 100.0 * cov[3] / (double)n,
-                        100.0 * cov[4] / (double)n);
-        }
-
         // cache at this geometric boundary
         if(source_piece)
           _update_raster_mask_cache(it_piece, out, roo, source_piece, raster_mask_id);
@@ -3848,16 +3822,10 @@ float *dt_dev_transform_image_raster(dt_dev_pixelpipe_iop_t *piece,
   GList *first = piece->pipe->nodes;
   if(!first) return NULL;
 
-  // The raster enters at the pipe's INPUT buffer, so that is the geometry to
-  // resample into -- not the first node's processed_roi_in.
-  //
-  // Reading the first node was wrong and failed silently: pipe->nodes is ordered
-  // by iop_order and its head is whatever module sorts first, enabled or not.
-  // On a float HDR DNG that is rawprepare, which is disabled (the merge already
-  // normalised black), so its processed_roi_in was never written and read back
-  // as zeros -- and the whole coverage feature quietly did nothing. The pipe's
-  // own input dimensions are always populated and are what "image origin"
-  // actually means.
+  // The raster enters at the pipe's input buffer, so that is the geometry to
+  // resample into. Not the first node's processed_roi_in: pipe->nodes is ordered
+  // by iop_order and its head may be a disabled module -- rawprepare on a float
+  // HDR DNG, for instance -- whose processed_roi_* were never written.
   dt_iop_roi_t src_roi = { .x = 0,
                            .y = 0,
                            .width = piece->pipe->iwidth,
@@ -3869,11 +3837,10 @@ float *dt_dev_transform_image_raster(dt_dev_pixelpipe_iop_t *piece,
   float *start = dt_iop_image_alloc(roi_in->width, roi_in->height, 1);
   if(!start) return NULL;
 
-  // Bilinear from the 8-bit plane into [0,1]. Deliberately not nearest-neighbour:
-  // a destination sample straddling the coverage boundary should come out
-  // fractional, so that the caller's threshold just below 1.0 rejects it. Under
-  // nearest-neighbour such a sample would snap to fully covered and the final
-  // crop would then include photosites no frame actually measured.
+  // Bilinear from the 8-bit plane into [0,1], deliberately not nearest-neighbour:
+  // a sample straddling the coverage boundary must come out fractional so the
+  // caller's threshold rejects it. Nearest-neighbour would snap it to fully
+  // covered, and the final crop would then include unmeasured photosites.
   const float sx = (float)mask_width / (float)roi_in->width;
   const float sy = (float)mask_height / (float)roi_in->height;
 

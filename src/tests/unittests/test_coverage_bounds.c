@@ -224,9 +224,9 @@ static void test_coverage_curved_boundary(void **state)
   _assert_matches_brute(mask, W, H);
 }
 
-// The threshold must be strict about partial coverage: a mask full of values
-// just below 1.0 -- exactly what bilinear resampling of a coverage boundary
-// produces -- must be rejected when the threshold sits just under 1.0.
+// The threshold must separate covered from partially-covered: a column of
+// fractional values -- what resampling a coverage boundary produces -- must be
+// excluded when the threshold sits above it, and included when it does not.
 static void test_coverage_threshold_rejects_partial(void **state)
 {
   (void)state;

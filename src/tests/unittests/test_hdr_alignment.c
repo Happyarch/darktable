@@ -143,7 +143,8 @@ static void test_hdr_align_reduces_misalignment(void **state)
 
   dt_hdr_align_result_t info;
   const gboolean ok =
-      dt_hdr_alignment_align_frame(a, mov, out, NULL, TEST_W, TEST_H, TEST_FILTERS, NULL, &info);
+      dt_hdr_alignment_align_frame(a, mov, out, NULL, TEST_W, TEST_H,
+                                   TEST_FILTERS, NULL, &info);
 
   if(info.status == DT_HDR_ALIGN_DISABLED)
   {
@@ -228,7 +229,8 @@ static void test_hdr_align_cfa_modulated(void **state)
 
   dt_hdr_align_result_t info;
   const gboolean ok =
-      dt_hdr_alignment_align_frame(a, mov, out, NULL, TEST_W, TEST_H, TEST_FILTERS, NULL, &info);
+      dt_hdr_alignment_align_frame(a, mov, out, NULL, TEST_W, TEST_H,
+                                   TEST_FILTERS, NULL, &info);
 
   if(info.status == DT_HDR_ALIGN_DISABLED)
   {
@@ -312,7 +314,8 @@ static void test_hdr_align_reference_reused_across_frames(void **state)
 
     dt_hdr_align_result_t info;
     const gboolean ok =
-        dt_hdr_alignment_align_frame(a, mov, out, NULL, TEST_W, TEST_H, TEST_FILTERS, NULL, &info);
+        dt_hdr_alignment_align_frame(a, mov, out, NULL, TEST_W, TEST_H,
+                                   TEST_FILTERS, NULL, &info);
 
     if(info.status == DT_HDR_ALIGN_DISABLED)
     {
@@ -366,7 +369,8 @@ static void test_hdr_validity_written_on_every_path(void **state)
   // buffer. Every byte must therefore read back as covered.
   memset(valid, 0x7f, TEST_W * TEST_H);
   dt_hdr_align_result_t info;
-  dt_hdr_alignment_align_frame(a, ref, out, valid, TEST_W, TEST_H, TEST_FILTERS, NULL, &info);
+  dt_hdr_alignment_align_frame(a, ref, out, valid, TEST_W, TEST_H,
+                               TEST_FILTERS, NULL, &info);
   for(size_t k = 0; k < (size_t)TEST_W * TEST_H; k++)
     assert_int_equal(valid[k], DT_HDR_VALID);
 
@@ -423,7 +427,8 @@ static void test_hdr_validity_marks_translated_edges(void **state)
   memset(valid, 0x7f, TEST_W * TEST_H);
   dt_hdr_align_result_t info;
   const gboolean ok =
-      dt_hdr_alignment_align_frame(a, mov, out, valid, TEST_W, TEST_H, TEST_FILTERS, NULL, &info);
+      dt_hdr_alignment_align_frame(a, mov, out, valid, TEST_W, TEST_H,
+                                   TEST_FILTERS, NULL, &info);
 
   if(!ok)
   {

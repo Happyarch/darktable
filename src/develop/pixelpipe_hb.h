@@ -438,10 +438,9 @@ float *dt_dev_get_raster_mask(dt_dev_pixelpipe_iop_t *piece,
 
    @p mask is an 8-bit plane at image resolution (@p mask_width x @p mask_height,
    non-zero meaning covered). It is resampled to the pipe's input geometry and
-   then walked forward. Resampling is bilinear, which combined with the caller
-   thresholding just below 1.0 is conservative in the right direction: any
-   destination sample that drew on even one uncovered photosite lands under the
-   threshold and is treated as uncovered.
+   then walked forward. Resampling is bilinear so that a sample drawing on even
+   one uncovered photosite comes out fractional, and the caller's threshold can
+   reject it; nearest-neighbour would snap such a sample to fully covered.
 
    @p exclusive stops before @p target_module instead of after it, giving the mask
    in the geometry that module READS rather than writes. The crop module wants
