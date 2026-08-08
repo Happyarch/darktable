@@ -112,7 +112,10 @@ typedef struct dt_iop_crop_gui_data_t
      exists for. Recomputed whenever the pipe hash moves. */
   uint8_t *cov_mask;             // image-resolution coverage plane, or NULL
   int cov_mask_w, cov_mask_h;
-  gboolean cov_mask_probed;      // we have already tried to load it (NULL = none)
+  // Image the mask was probed for. gui_data outlives the image -- gui_init()
+  // runs once per module instance, not per image -- so a plain "already tried"
+  // flag would carry one image's mask onto the next one.
+  dt_imgid_t cov_imgid;
   gboolean cov_valid;            // cov_* below hold a usable rectangle
   float cov_x, cov_y, cov_w, cov_h;  // fractions of the processed buffer
   dt_hash_t cov_pipe_hash;
@@ -435,12 +438,18 @@ static gboolean _set_coverage_clip(dt_iop_module_t *self)
   dt_iop_crop_gui_data_t *g = self->gui_data;
   if(!g) return FALSE;
 
-  // Only a merged HDR carries a coverage mask; every other image answers NULL
-  // once and is never probed again.
-  if(!g->cov_mask_probed)
+  // Re-probe whenever the darkroom moves to a different image. Only a merged HDR
+  // carries a coverage mask; every other image answers NULL and is not probed
+  // again until the image changes.
+  const dt_image_t *img = &self->dev->image_storage;
+  if(g->cov_imgid != img->id)
   {
-    g->cov_mask_probed = TRUE;
-    const dt_image_t *img = &self->dev->image_storage;
+    dt_free_align(g->cov_mask);
+    g->cov_mask = NULL;
+    g->cov_valid = FALSE;
+    g->cov_pipe_hash = DT_INVALID_HASH;
+    g->cov_imgid = img->id;
+
     if(img->flags & DT_IMAGE_HDR)
     {
       char pathname[PATH_MAX] = { 0 };
@@ -1621,7 +1630,7 @@ void gui_cleanup(dt_iop_module_t *self)
   g->aspect_list = NULL;
   dt_free_align(g->cov_mask);
   g->cov_mask = NULL;
-  g->cov_mask_probed = FALSE;
+  g->cov_imgid = NO_IMGID;
   g->cov_valid = FALSE;
 }
 
