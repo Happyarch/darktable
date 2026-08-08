@@ -470,12 +470,12 @@ static gboolean _set_coverage_clip(dt_iop_module_t *self)
                                               self, TRUE, &roi);
   if(!mask) return g->cov_valid;
 
-  // Threshold just below 1.0, not at some tolerant fraction: resampling and
-  // geometric distortion both produce partially-covered samples, and a pixel
-  // that is only mostly covered is one the bracket did not fully measure.
+  // See DT_COVERAGE_THRESHOLD: this cannot be "just below 1.0". By the time the
+  // mask reaches here it has been through several interpolating resamples and
+  // its fully-covered interior no longer reads as exactly 1.0.
   dt_coverage_rect_t r;
   const gboolean ok = dt_coverage_largest_rect(mask, roi.width, roi.height,
-                                               1.0f - 1e-6f, &r);
+                                               DT_COVERAGE_THRESHOLD, &r);
   dt_free_align(mask);
 
   g->cov_valid = FALSE;

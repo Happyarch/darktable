@@ -34,6 +34,37 @@ typedef struct dt_coverage_rect_t
   int x, y, width, height;
 } dt_coverage_rect_t;
 
+/* Threshold separating "this pixel was fully measured" from "this pixel drew on
+ * something that was not".
+ *
+ * NOT 1.0 and not 1.0 - 1e-6, and the reason is worth stating precisely because
+ * it is smaller and nastier than it looks. A coverage plane reaching the crop
+ * has been through several interpolating resamples -- a downscale in demosaic, a
+ * warp in lens correction. That does NOT broadly drift the solid interior off
+ * 1.0: measured on a real merge, 99.89% of samples still pass 1.0 - 1e-6. The
+ * damage is a few hundred SCATTERED samples, about 0.01% of the frame, sitting
+ * just under 1.0 from interpolation rounding.
+ *
+ * A largest-all-covered-rectangle search is close to the worst possible consumer
+ * of that. One isolated sub-threshold pixel splits every rectangle passing
+ * through its row and column. Measured: raising the cut-off from 1.0 - 1e-6 to
+ * 0.99 -- reclassifying roughly 0.01% of samples -- changed the answer from
+ * 2800x1516 to 2804x1864. Several hundred stray pixels were costing 348 rows.
+ *
+ * 0.99 sits in the gap between two genuinely separate populations: interpolation
+ * rounding leaves samples a hair under 1.0, while a pixel that really touched an
+ * uncovered neighbour loses a whole kernel tap and lands far lower -- near 0.75
+ * for one tap of four. Pixels in between are the boundary ramp, and excluding
+ * them is the conservative direction, which is the one this feature must err in.
+ *
+ * KNOWN FRAGILITY: this makes the result sensitive to a very small number of
+ * stray samples. It is robust for the interpolators in play now, but a noisier
+ * mask would want a morphological opening (erode then dilate by a pixel or two)
+ * before the search, to delete isolated holes rather than rely on a threshold to
+ * miss them.
+ */
+#define DT_COVERAGE_THRESHOLD 0.99f
+
 /* Find the largest all-covered axis-aligned rectangle in `mask`.
  *
  * A pixel counts as covered when its value is >= `threshold`. The caller picks
