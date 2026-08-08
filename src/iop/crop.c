@@ -92,6 +92,7 @@ typedef struct dt_iop_crop_gui_data_t
   GtkWidget *cx, *cy, *cw, *ch;
   GList *aspect_list;
   GtkWidget *aspect_presets;
+  GtkWidget *cov_button;
 
   float button_down_zoom_x, button_down_zoom_y;
 
@@ -1242,6 +1243,11 @@ void gui_update(dt_iop_module_t *self)
   dt_iop_crop_gui_data_t *g = self->gui_data;
   dt_iop_crop_params_t *p = self->params;
 
+  // Probing costs one speculative read of the file, and only for a merged HDR;
+  // everything else answers NULL once and is never asked again.
+  _set_coverage_clip(self);
+  gtk_widget_set_visible(g->cov_button, g->cov_mask != NULL);
+
   if(p->ratio_d == -1 && p->ratio_n == -1)
   {
     p->ratio_d = dt_conf_get_int("plugins/darkroom/crop/ratio_d");
@@ -1307,6 +1313,31 @@ static void _event_aspect_flip(GtkWidget *button, dt_iop_module_t *self)
   dt_iop_crop_gui_data_t *g = self->gui_data;
   dt_iop_crop_params_t *p = self->params;
   _commit_box(self, g, p, TRUE);
+}
+
+// Snap the crop to the region every bracket frame measured.
+//
+// This only moves the GUI box and commits it the usual way, so the result is an
+// ordinary crop: it is written to history, it survives to export, and the user
+// can adjust or undo it like any other. That is deliberate. The coverage
+// rectangle itself is transient and tracks the lens correction, but a crop the
+// user asked for should not silently move under them afterwards.
+static void _event_crop_to_coverage(GtkWidget *button, dt_iop_module_t *self)
+{
+  dt_iop_crop_gui_data_t *g = self->gui_data;
+  dt_iop_crop_params_t *p = self->params;
+
+  if(!_set_coverage_clip(self)) return;
+
+  g->clip_x = g->cov_x;
+  g->clip_y = g->cov_y;
+  g->clip_w = g->cov_w - g->cov_x;
+  g->clip_h = g->cov_h - g->cov_y;
+
+  // _commit_box() reapplies any locked aspect ratio, which can only shrink the
+  // box further, so the committed crop stays inside the covered region.
+  _commit_box(self, g, p, TRUE);
+  dt_control_queue_redraw_center();
 }
 
 static gint _aspect_ratio_cmp(const dt_iop_crop_aspect_t *a,
@@ -1512,7 +1543,22 @@ void gui_init(dt_iop_module_t *self)
                              _event_aspect_flip,
                              _("flip crop orientation between horizontal and vertical"));
 
-  GtkWidget *box_enabled = dt_gui_vbox(g->aspect_presets);
+  // Only shown for an image carrying an HDR merge coverage mask; gui_update()
+  // hides it again for everything else.
+  g->cov_button = dt_iop_button_new(self, N_("crop to covered area"),
+                                    G_CALLBACK(_event_crop_to_coverage),
+                                    FALSE, 0, (GdkModifierType)0,
+                                    NULL, 0, NULL);
+  gtk_widget_set_tooltip_text
+    (g->cov_button,
+     _("crop to the largest rectangle that every frame of the merged\n"
+       "exposure bracket actually covers, so no pixel is left that only\n"
+       "some of the frames contributed to"));
+  // the module is shown with gtk_widget_show_all(), which would override the
+  // visibility gui_update() sets
+  gtk_widget_set_no_show_all(g->cov_button, TRUE);
+
+  GtkWidget *box_enabled = dt_gui_vbox(g->aspect_presets, g->cov_button);
 
   // we put margins values under an expander
   dt_gui_new_collapsible_section
