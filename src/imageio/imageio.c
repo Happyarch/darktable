@@ -82,7 +82,6 @@
   #endif
 #endif
 
-#include <assert.h>
 #include <glib/gstdio.h>
 #include <inttypes.h>
 #include <math.h>
@@ -198,6 +197,28 @@ typedef struct {
   const char   *searchstring;	   // sub-signature which might be anywhere in first 512 bytes of file
 } dt_magic_bytes_t;
 
+// RawSpeed first. If it can't decode the file, LibRaw gets a chance for
+// the formats it supports and RawSpeed doesn't (see the fallback table
+// in imageio_libraw.c), e.g. Nikon HE/HE*, Sony ARW 6, Fujifilm lossy.
+static dt_imageio_retval_t _open_rawspeed(dt_image_t *img,
+                                          const char *filename,
+                                          dt_mipmap_buffer_t *mbuf)
+{
+  const dt_imageio_retval_t ret = dt_imageio_open_rawspeed(img, filename, mbuf);
+#ifdef HAVE_LIBRAW
+  if(ret != DT_IMAGEIO_OK
+     && ret != DT_IMAGEIO_IOERROR
+     && ret != DT_IMAGEIO_CACHE_FULL)
+  {
+    const dt_imageio_retval_t lr_ret =
+      dt_imageio_open_libraw_fallback(img, filename, mbuf, ret);
+    if(lr_ret != DT_IMAGEIO_UNSUPPORTED_FORMAT)
+      return lr_ret;
+  }
+#endif
+  return ret;
+}
+
 static dt_imageio_retval_t _try_open_as_tiff_on_failure_fallback_to_rawspeed
    (dt_image_t *img,
     const char *filename,
@@ -271,47 +292,47 @@ static const dt_magic_bytes_t _magic_signatures[] = {
   { DT_FILETYPE_RGBE, TRUE, 0, 7, dt_imageio_open_rgbe,
     { '#', '?', 'R', 'G', 'B', 'E', 0x0A } },
   // original v1 CRW
-  { DT_FILETYPE_CRW, TRUE, 0, 14, dt_imageio_open_rawspeed,
+  { DT_FILETYPE_CRW, TRUE, 0, 14, _open_rawspeed,
     { 'I', 'I', 0x1A, 0x00, 0x00, 0x00, 'H', 'E', 'A', 'P', 'C', 'C', 'D', 'R' } },
   // most CR2
-  { DT_FILETYPE_CR2, TRUE, 0, 10, dt_imageio_open_rawspeed,
+  { DT_FILETYPE_CR2, TRUE, 0, 10, _open_rawspeed,
     { 'I', 'I', '*', 0x00, 0x10, 0x00, 0x00, 0x00, 'C', 'R' } },
   // CR3 (ISOBMFF)
   { DT_FILETYPE_CR3, TRUE, 0, 24, dt_imageio_open_libraw,
     { 0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p', 'c', 'r', 'x', ' ',
       0x00, 0x00, 0x00, 0x01, 'c', 'r', 'x', ' ', 'i', 's', 'o', 'm' } },
   // older Canon RAW formats using TIF extension
-  { DT_FILETYPE_CRW, TRUE, 0, 10, dt_imageio_open_rawspeed,
+  { DT_FILETYPE_CRW, TRUE, 0, 10, _open_rawspeed,
     { 'I', 'I', '*', 0x00, 0x00, 0x03, 0x00, 0x00, 0xFF, 0x01 } }, // i.e. DCS1
-  { DT_FILETYPE_CRW, TRUE, 0, 10, dt_imageio_open_rawspeed,
+  { DT_FILETYPE_CRW, TRUE, 0, 10, _open_rawspeed,
     { 'M', 'M', 0x00, '*', 0x00, 0x00, 0x00, 0x10, 0xBA, 0xB0 } }, // i.e. 1D, 1Ds
-  { DT_FILETYPE_CRW, TRUE, 0, 10, dt_imageio_open_rawspeed,
+  { DT_FILETYPE_CRW, TRUE, 0, 10, _open_rawspeed,
     { 'M', 'M', 0x00, '*', 0x00, 0x00, 0x11, 0x34, 0x00, 0x04 } }, // i.e. D2000
   // older Kodak RAW formats using TIF extension
-  { DT_FILETYPE_KODAK, TRUE, 0, 10, dt_imageio_open_rawspeed,
+  { DT_FILETYPE_KODAK, TRUE, 0, 10, _open_rawspeed,
     { 'I', 'I', '*', 0x00, 0x00, 0x03, 0x00, 0x00, 0x7C, 0x01 } }, // i.e. DCS460D
-  { DT_FILETYPE_KODAK, TRUE, 0, 10, dt_imageio_open_rawspeed,
+  { DT_FILETYPE_KODAK, TRUE, 0, 10, _open_rawspeed,
     { 'M', 'M', 0x00, '*', 0x00, 0x00, 0x11, 0xA8, 0x00, 0x04 } }, // i.e. DCS520C
-  { DT_FILETYPE_KODAK, TRUE, 0, 10, dt_imageio_open_rawspeed,
+  { DT_FILETYPE_KODAK, TRUE, 0, 10, _open_rawspeed,
     { 'M', 'M', 0x00, '*', 0x00, 0x00, 0x11, 0x76, 0x00, 0x04 } }, // i.e. DCS560C
   // IIQ raw images, may use either .IIQ or .TIF extension
-  { DT_FILETYPE_IIQ, TRUE, 8, 4, dt_imageio_open_rawspeed,
+  { DT_FILETYPE_IIQ, TRUE, 8, 4, _open_rawspeed,
     { 'I', 'I', 'I', 'I' } },
   // Fujifilm RAF
-  { DT_FILETYPE_RAF, TRUE, 0, 15, dt_imageio_open_rawspeed,
+  { DT_FILETYPE_RAF, TRUE, 0, 15, _open_rawspeed,
     { 'F', 'U', 'J', 'I', 'F', 'I', 'L', 'M', 'C', 'C', 'D', '-', 'R', 'A', 'W' }},
   // Minolta MRW file
-  { DT_FILETYPE_MRW, TRUE, 0, 4, dt_imageio_open_rawspeed,
+  { DT_FILETYPE_MRW, TRUE, 0, 4, _open_rawspeed,
     { 0x00, 'M', 'R', 'M' } },
   // Olympus ORF file
-  { DT_FILETYPE_ORF, TRUE, 0, 4, dt_imageio_open_rawspeed,
+  { DT_FILETYPE_ORF, TRUE, 0, 4, _open_rawspeed,
     { 'I', 'I', 'R', 'O' } },   // most Olympus models
-  { DT_FILETYPE_ORF, TRUE, 0, 4, dt_imageio_open_rawspeed,
+  { DT_FILETYPE_ORF, TRUE, 0, 4, _open_rawspeed,
     { 'I', 'I', 'R', 'S' } },	// C7070WZ
-  { DT_FILETYPE_ORF, TRUE, 0, 4, dt_imageio_open_rawspeed,
+  { DT_FILETYPE_ORF, TRUE, 0, 4, _open_rawspeed,
     { 'M', 'M', 'O', 'R' } },   // E-10
   // Panasonic RW2 file
-  { DT_FILETYPE_RW2, TRUE, 0, 8, dt_imageio_open_rawspeed,
+  { DT_FILETYPE_RW2, TRUE, 0, 8, _open_rawspeed,
     { 'I', 'I', 'U', 0x00, 0x08, 0x00, 0x00, 0x00 } },
   // Sigma Foveon X3F file
   { DT_FILETYPE_X3F, TRUE, 0, 4, dt_imageio_open_libraw,
@@ -598,7 +619,7 @@ static dt_imageio_retval_t _try_open_as_tiff_on_failure_fallback_to_rawspeed
   dt_imageio_retval_t ret = DT_IMAGEIO_LOAD_FAILED;
   ret = dt_imageio_open_tiff(img, filename, mbuf);
   if(!_image_handled(ret))
-    ret = dt_imageio_open_rawspeed(img, filename, mbuf);
+    ret = _open_rawspeed(img, filename, mbuf);
 
   return ret;
 }
@@ -675,7 +696,7 @@ gboolean dt_imageio_large_thumbnail(const char *filename,
     if(dt_imageio_jpeg_decompress_header(buf, bufsize, &jpg))
       goto error;
 
-    *buffer = dt_alloc_align_uint8(4 * jpg.width * jpg.height);
+    *buffer = dt_alloc_align_uint8((size_t)4 * jpg.width * jpg.height);
     if(!*buffer) goto error;
 
     *width = jpg.width;
@@ -1040,8 +1061,6 @@ static double _get_pipescale(dt_dev_pixelpipe_t *pipe,
   return fmin(scalex, scaley);
 }
 
-// internal function: to avoid exif blob reading + 8-bit byteorder
-// flag + high-quality override
 gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
                                       const char *filename,
                                       dt_imageio_module_format_t *format,
@@ -1101,13 +1120,16 @@ gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
   const int wd = img->width;
   const int ht = img->height;
 
+  // Check if masks/layers are supported for this format
+  const gboolean layers = export_masks
+            && (format->flags(NULL) & FORMAT_FLAGS_SUPPORT_LAYERS) == FORMAT_FLAGS_SUPPORT_LAYERS;
+
   dt_times_t start;
   dt_get_perf_times(&start);
   dt_dev_pixelpipe_t pipe;
   gboolean res = thumbnail_export
     ? dt_dev_pixelpipe_init_thumbnail(&pipe, wd, ht)
-    : dt_dev_pixelpipe_init_export(&pipe, wd, ht,
-                                   format->levels(format_params), export_masks);
+    : dt_dev_pixelpipe_init_export(&pipe, wd, ht, format->levels(format_params), layers);
   if(!res)
   {
     dt_control_log(
@@ -1298,7 +1320,7 @@ gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
   double scale = _get_pipescale(&pipe, width, height, max_scale);
   float origin[2] = { 0.0f, 0.0f };
 
-  if(dt_dev_distort_backtransform_plus(&dev, &pipe, 0.0,
+  if(dt_dev_distort_backtransform_plus(&dev, &pipe, 0,
                                        DT_DEV_TRANSFORM_DIR_ALL, origin, 1))
   {
     if(width == 0) width = pipe.processed_width;
@@ -1652,7 +1674,7 @@ dt_imageio_retval_t dt_imageio_open(dt_image_t *img,
 
     // try using rawspeed to load a raw
     if(!_image_handled(ret))
-      ret = dt_imageio_open_rawspeed(img, filename, buf);
+      ret = _open_rawspeed(img, filename, buf);
 
     // fallback that tries to open file via LibRaw to support Canon CR3
     if(!_image_handled(ret))
@@ -1732,7 +1754,7 @@ static int _preview_write_image(dt_imageio_module_data_t *data,
   _imageio_preview_t *d = (_imageio_preview_t *)data;
 
   if(!in) return 1;
-  memcpy(d->buf, in, sizeof(uint32_t) * data->width * data->height);
+  memcpy(d->buf, in, sizeof(uint32_t) * (size_t)data->width * data->height);
   d->width = data->width;
   d->height = data->height;
 
@@ -1774,6 +1796,8 @@ cairo_surface_t *dt_imageio_preview(const dt_imgid_t imgid,
   dat.head.style_append = TRUE;
   dat.bpp = 8;
   dat.buf = (uint8_t *)dt_alloc_aligned(sizeof(uint32_t) * width * height);
+  if(!dat.buf)
+    return NULL;
 
   g_strlcpy(dat.head.style, style_name, sizeof(dat.head.style));
 
@@ -1796,6 +1820,30 @@ cairo_surface_t *dt_imageio_preview(const dt_imgid_t imgid,
     (dat.buf, CAIRO_FORMAT_RGB24, dat.head.width, dat.head.height, stride);
 
   return surface;
+}
+
+void dt_imageio_pq_light_level(const float *const rgba,
+                               const size_t npixels,
+                               float *const max_cll,
+                               float *const max_fall)
+{
+  float peak = 0.0f;
+  double sum = 0.0;
+
+  // dt_hdr_pq_decode() maps NaN to black and clamps Inf to the PQ maximum,
+  // so neither can poison the sum or overflow the writers' integer fields
+  DT_OMP_FOR_SIMD(reduction(max : peak) reduction(+ : sum))
+  for(size_t k = 0; k < npixels; k++)
+  {
+    const float *const px = &rgba[4 * k];
+    const float nits = DT_HDR_REFERENCE_WHITE_NITS
+      * dt_hdr_pq_decode(fmaxf(fmaxf(px[0], px[1]), px[2]));
+    peak = fmaxf(peak, nits);
+    sum += nits;
+  }
+
+  *max_cll = peak;
+  *max_fall = npixels ? (float)(sum / (double)npixels) : 0.0f;
 }
 
 // clang-format off

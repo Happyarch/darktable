@@ -1,6 +1,6 @@
 /*
     This file is part of darktable,
-    Copyright (C) 2009-2024 darktable developers.
+    Copyright (C) 2009-2026 darktable developers.
 
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -16,7 +16,6 @@
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-#include <assert.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -256,7 +255,7 @@ static void _mask_display(const float *const restrict in,
   DT_OMP_FOR_SIMD(aligned(in, out: 64) aligned(mask_color: 16))
   for(size_t j = 0; j < buffsize; j+= 4)
   {
-    const float gray = interpolatef(mix, in[j + 3], 0.3f * in[j + 0] + 0.59f * in[j + 1] + 0.11f * in[j + 2]);
+    const float gray = mixf(0.3f * in[j + 0] + 0.59f * in[j + 1] + 0.11f * in[j + 2], in[j + 3], mix);
     const dt_aligned_pixel_t pixel = { gray, gray, gray, gray };
     _write_pixel(pixel, out + j, mask_color, in[j + 3] * alpha);
   }
@@ -336,7 +335,7 @@ void process(dt_iop_module_t *self,
   }
 
   if(mask_display)
-    dt_dev_pixelpipe_invalidate_cacheline(piece->pipe, i);
+    dt_dev_pixelpipe_invalidate_cacheline(piece->pipe, i, "gamma mask display");
 }
 
 void init(dt_iop_module_t *self)

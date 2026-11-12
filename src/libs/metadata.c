@@ -15,8 +15,6 @@
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
-#include "common/gdk_event_utils.h"
-
 #include "common/metadata.h"
 #include "common/collection.h"
 #include "common/darktable.h"
@@ -280,38 +278,23 @@ void gui_update(dt_lib_module_t *self)
 
   if(images)
   {
-    sqlite3_stmt *stmt;
-    // clang-format off
-    gchar *query = g_strdup_printf(
-                            "SELECT key, value, COUNT(id)"
-                            " FROM main.meta_data"
-                            " WHERE id IN (%s)"
-                            " GROUP BY key, value",
-                            images);
-    // clang-format on
+    GList *counts = dt_metadata_get_counts(images);
     g_free(images);
-    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), query, -1, &stmt, NULL);
 
-    while(sqlite3_step(stmt) == SQLITE_ROW)
+    for(GList *iter = counts; iter; iter = iter->next)
     {
-      if(sqlite3_column_bytes(stmt, 1))
-      {
-        const uint32_t key = (uint32_t)sqlite3_column_int(stmt, 0);
-        char *value = g_strdup((char *)sqlite3_column_text(stmt, 1));
-        const uint32_t count = (uint32_t)sqlite3_column_int(stmt, 2);
+      const dt_metadata_count_t *c = iter->data;
 
-        GList *texts = g_hash_table_lookup(d->metadata_texts, GINT_TO_POINTER(key));
-        texts = g_list_prepend(texts, value);
-        g_hash_table_replace(d->metadata_texts,
-                             GINT_TO_POINTER(key),
-                             texts);
-        g_hash_table_replace(d->metadata_counts,
-                             GINT_TO_POINTER(key),
-                             GINT_TO_POINTER((count == imgs_count) ? 2 : 1));
-      }
+      GList *texts = g_hash_table_lookup(d->metadata_texts, GINT_TO_POINTER(c->key));
+      texts = g_list_prepend(texts, g_strdup(c->value));
+      g_hash_table_replace(d->metadata_texts,
+                           GINT_TO_POINTER(c->key),
+                           texts);
+      g_hash_table_replace(d->metadata_counts,
+                           GINT_TO_POINTER(c->key),
+                           GINT_TO_POINTER((c->count == imgs_count) ? 2 : 1));
     }
-    sqlite3_finalize(stmt);
-    g_free(query);
+    g_list_free_full(counts, dt_metadata_count_free);
   }
 
   DT_ENTER_GUI_UPDATE();
@@ -420,24 +403,27 @@ static void _cancel_button_clicked(GtkButton *button,
   gtk_window_set_focus(GTK_WINDOW(dt_ui_main_window(darktable.gui->ui)), NULL);
 }
 
-static gboolean _key_pressed(GtkWidget *textview,
-                             GdkEventKey *event,
-                             dt_lib_module_t *self)
+static gboolean _key_pressed_cb(GtkEventControllerKey *controller,
+                                   guint keyval,
+                                   guint keycode,
+                                   GdkModifierType state,
+                                   dt_lib_module_t *self)
 {
+  GtkWidget *textview = dt_gui_get_widget(controller);
   dt_lib_metadata_t *d = self->data;
 
-  switch(dt_gdk_event_get_keyval(event))
+  switch(keyval)
   {
     case GDK_KEY_Return:
     case GDK_KEY_KP_Enter:
-      if(!dt_modifier_is(dt_gdk_event_get_state(event), GDK_CONTROL_MASK))
+      if(!dt_modifier_is(state, GDK_CONTROL_MASK))
       {
         gtk_button_clicked(GTK_BUTTON(d->apply_button));
         return TRUE;
       }
       break;
     case GDK_KEY_Escape:
-      if(dt_modifier_is(dt_gdk_event_get_state(event), 0))
+      if(dt_modifier_is(state, 0))
       {
         gtk_button_clicked(GTK_BUTTON(d->cancel_button));
         return TRUE;
@@ -447,7 +433,19 @@ static gboolean _key_pressed(GtkWidget *textview,
       break;
   }
 
-  return gtk_text_view_im_context_filter_keypress(GTK_TEXT_VIEW(textview), event);
+  GdkEvent *event = dt_gui_get_current_event(GTK_EVENT_CONTROLLER(controller));
+#if GTK_CHECK_VERSION(4, 0, 0)
+  /* GTK4: GtkTextView's internal key controller does the IM filtering
+   * itself; gtk_text_view_im_context_filter_keypress() is gone.  Let
+   * the event propagate so the textview handles it natively. */
+  (void)event;
+  return FALSE;
+#else
+  const gboolean handled =
+    gtk_text_view_im_context_filter_keypress(GTK_TEXT_VIEW(textview), (GdkEventKey *)event);
+  gdk_event_free(event);
+  return handled;
+#endif
 }
 
 static gboolean _textview_focus(GtkWidget *widget,
@@ -538,42 +536,67 @@ void gui_reset(dt_lib_module_t *self)
   _write_metadata(self);
 }
 
-static void _menu_line_activated(GtkMenuItem *menuitem, GtkTextView *textview)
+static void _set_text_activated(GSimpleAction *action,
+                                GVariant *parameter,
+                                gpointer user_data)
 {
-  GtkTextBuffer *buffer = gtk_text_view_get_buffer(textview);
-  gtk_text_buffer_set_text
-    (buffer,
-     gtk_label_get_text(GTK_LABEL(gtk_bin_get_child(GTK_BIN(menuitem)))), -1);
+  GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(user_data));
+  gtk_text_buffer_set_text(buffer, g_variant_get_string(parameter, NULL), -1);
 }
 
-static void _populate_popup_multi(GtkTextView *textview,
-                                  GtkWidget *popup,
-                                  dt_lib_module_t *self)
+// while the selected images disagree on a field, a right-click offers their
+// values instead of the text view's own context menu
+static void _textview_secondary_pressed(GtkGestureSingle *gesture,
+                                        const int n_press,
+                                        const double x,
+                                        const double y,
+                                        dt_lib_module_t *self)
 {
+  GtkWidget *textview = dt_gui_get_widget(gesture);
+  if(!_is_leave_unchanged(GTK_TEXT_VIEW(textview))) return;
+
   const dt_lib_metadata_t *d = self->data;
-
-  if(!_is_leave_unchanged(textview)) return;
-
-  // get keyid from textview
   const uint32_t key = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(textview), "key"));
   GList *texts = g_hash_table_lookup(d->metadata_texts, GINT_TO_POINTER(key));
+  if(!texts) return;
 
-  gtk_menu_shell_append(GTK_MENU_SHELL(popup),gtk_separator_menu_item_new());
+  // keeps the text view's own gesture from opening its context menu as well
+  dt_gui_claim(gesture);
 
+  if(!gtk_widget_get_action_group(textview, "metadata"))
+  {
+    const GActionEntry entries[] = { { "set-text", _set_text_activated, "s" } };
+    GSimpleActionGroup *group = g_simple_action_group_new();
+    g_action_map_add_action_entries(G_ACTION_MAP(group), entries,
+                                    G_N_ELEMENTS(entries), textview);
+    gtk_widget_insert_action_group(textview, "metadata", G_ACTION_GROUP(group));
+    g_object_unref(group);
+  }
+
+  GMenu *menu = g_menu_new();
   for(GList *item = texts; item; item = item->next)
   {
-    GtkWidget *new_line = gtk_menu_item_new_with_label(item->data);
-    g_signal_connect(G_OBJECT(new_line), "activate", G_CALLBACK(_menu_line_activated), textview);
-    gtk_menu_shell_append(GTK_MENU_SHELL(popup), new_line);
+    gchar *label = dt_str_unmnemonic(item->data);
+    GMenuItem *mi = g_menu_item_new(label, NULL);
+    g_free(label);
+    g_menu_item_set_action_and_target_value(mi, "metadata.set-text",
+                                            g_variant_new_string(item->data));
+    g_menu_append_item(menu, mi);
+    g_object_unref(mi);
   }
-  gtk_widget_show_all(popup);
+
+  GtkWidget *popover = dt_gui_popover_menu_from_model(textview, menu);
+  g_object_unref(menu);
+  const GdkRectangle rect = { x, y, 1, 1 };
+  gtk_popover_set_pointing_to(GTK_POPOVER(popover), &rect);
+  gtk_popover_popup(GTK_POPOVER(popover));
 }
 
-static gboolean _metadata_reset(GtkWidget *label,
-                                GdkEventButton *event,
-                                GtkWidget *widget)
+static void _metadata_reset_cb(GtkGestureSingle *gesture, int n_press,
+                                  double x, double y,
+                                  GtkWidget *widget)
 {
-  if(dt_gdk_event_get_type(event) == GDK_2BUTTON_PRESS)
+  if(n_press >= 2)
   {
     g_object_set_data(G_OBJECT(widget), "tv_multiple", GINT_TO_POINTER(FALSE));
     GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(widget));
@@ -582,7 +605,6 @@ static gboolean _metadata_reset(GtkWidget *label,
     else
       g_signal_emit_by_name(G_OBJECT(buffer), "changed"); // even if unchanged
   }
-  return TRUE;
 }
 
 static void _add_grid_row(dt_metadata_t *metadata, int row, dt_lib_module_t *self)
@@ -640,10 +662,14 @@ static void _add_grid_row(dt_metadata_t *metadata, int row, dt_lib_module_t *sel
   gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(textview), GTK_WRAP_WORD_CHAR);
   gtk_text_view_set_accepts_tab(GTK_TEXT_VIEW(textview), FALSE);
   gtk_widget_add_events(textview, GDK_FOCUS_CHANGE_MASK | GDK_ENTER_NOTIFY_MASK);
-  g_signal_connect(textview, "key-press-event", G_CALLBACK(_key_pressed), self);
+  dt_gui_connect_key(textview, _key_pressed_cb, self);
   g_signal_connect(textview, "focus", G_CALLBACK(_textview_focus), self);
-  g_signal_connect(textview, "populate-popup", G_CALLBACK(_populate_popup_multi), self);
-  g_signal_connect(labelev, "button-press-event", G_CALLBACK(_metadata_reset), textview);
+  GtkGestureSingle *secondary = dt_gui_connect_click(textview, _textview_secondary_pressed,
+                                                     NULL, self);
+  gtk_gesture_single_set_button(secondary, GDK_BUTTON_SECONDARY);
+  gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(secondary),
+                                             GTK_PHASE_TARGET);
+  dt_gui_connect_click_all(labelev, _metadata_reset_cb, NULL, textview);
   g_signal_connect(buffer, "changed", G_CALLBACK(_textbuffer_changed), self);
   gtk_widget_set_hexpand(textview, TRUE);
   gtk_widget_set_vexpand(textview, TRUE);
@@ -830,9 +856,11 @@ static void _fill_grid(dt_lib_module_t *self)
   dt_lib_gui_queue_update(self);
 }
 
-static void _menuitem_preferences(GtkMenuItem *menuitem,
-                                  dt_lib_module_t *self)
+static void _menuitem_preferences(GSimpleAction *action,
+                                  GVariant *parameter,
+                                  gpointer user_data)
 {
+  dt_lib_module_t *self = (dt_lib_module_t *)user_data;
   dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
 
   GtkCellEditable *active_editable = NULL;
@@ -849,7 +877,7 @@ static void _menuitem_preferences(GtkMenuItem *menuitem,
   gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_ACCEPT);
   dt_gui_dialog_add_help(GTK_DIALOG(dialog), "metadata_preferences");
   dt_gui_dialog_restore_size(GTK_DIALOG(dialog), "metadata");
-  g_signal_connect(dialog, "key-press-event", G_CALLBACK(dt_handle_dialog_enter), NULL);
+  dt_gui_connect_key(dialog, dt_handle_dialog_enter, NULL);
 
   GtkListStore *store = gtk_list_store_new(DT_METADATA_PREF_NUM_COLS,
                                            G_TYPE_INT,      // key
@@ -958,29 +986,12 @@ static void _menuitem_preferences(GtkMenuItem *menuitem,
       gtk_cell_editable_editing_done(active_editable);
 
     // delete metadata
-    GList *keys_str = NULL;
-    for(GList *key_iter = d->metadata_to_delete; key_iter; key_iter = key_iter->next)
-      keys_str = g_list_prepend(keys_str, g_strdup_printf("%d", GPOINTER_TO_INT(key_iter->data)));
-    gchar *keys = dt_util_glist_to_str(",", keys_str);
-    g_list_free_full(keys_str, g_free);
     gboolean confirm_delete = TRUE;
-    sqlite3_stmt *stmt = NULL;
 
-    if(keys)
+    if(d->metadata_to_delete)
     {
       // check for images with that metadata assigned
-      uint32_t count = 0;
-      gchar *query = g_strdup_printf("SELECT COUNT(*)"
-                                     " FROM main.meta_data"
-                                     " WHERE key in (%s)",
-                                     keys);
-      DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
-                                  query,
-                                  -1, &stmt, NULL);
-      if(sqlite3_step(stmt) == SQLITE_ROW)
-        count = sqlite3_column_int(stmt, 0);
-      sqlite3_finalize(stmt);
-      g_free(query);
+      const uint32_t count = dt_metadata_count_assigned(d->metadata_to_delete);
 
       if(count > 0)
       {
@@ -993,27 +1004,7 @@ static void _menuitem_preferences(GtkMenuItem *menuitem,
       if(!confirm_delete)
         goto finish;
 
-      // delete the assignments
-      query = g_strdup_printf("DELETE FROM main.meta_data WHERE key IN (%s)",
-                              keys);
-      DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
-                                  query,
-                                  -1, &stmt, NULL);
-      sqlite3_step(stmt);
-      sqlite3_finalize(stmt);
-      g_free(query);
-
-      // now the metadata entries
-      query = g_strdup_printf("DELETE FROM data.meta_data WHERE key IN (%s)",
-                              keys);
-      DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
-                                  query,
-                                  -1, &stmt, NULL);
-      sqlite3_step(stmt);
-      sqlite3_finalize(stmt);
-      g_free(query);
-
-      g_free(keys);
+      dt_metadata_remove_keys(d->metadata_to_delete);
 
       dt_pthread_mutex_lock(&darktable.metadata_threadsafe);
       // remove the metadata from the variables substitution list
@@ -1074,22 +1065,11 @@ static void _menuitem_preferences(GtkMenuItem *menuitem,
       else
       {
         // update
-        DT_DEBUG_SQLITE3_PREPARE_V2
-          (dt_database_get(darktable.db),
-          "UPDATE data.meta_data"
-          " SET name = ?2"
-          "   , visible = ?3"
-          "   , private = ?4"
-          "   , display_order = ?5"
-          " WHERE key = ?1",
-          -1, &stmt, NULL);
-        DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, key);
-        DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, name, -1, SQLITE_TRANSIENT);
-        DT_DEBUG_SQLITE3_BIND_INT(stmt, 3, visible);
-        DT_DEBUG_SQLITE3_BIND_INT(stmt, 4, private);
-        DT_DEBUG_SQLITE3_BIND_INT(stmt, 5, display_order);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
+        dt_metadata_update_metadata(&(dt_metadata_t){ .key = key,
+                                                      .name = name,
+                                                      .visible = visible,
+                                                      .priv = private,
+                                                      .display_order = display_order });
 
         dt_metadata_t *metadata = dt_metadata_get_metadata_by_keyid(key);
         g_free(metadata->name);
@@ -1119,11 +1099,12 @@ finish:
   gtk_widget_destroy(dialog);
 }
 
-void set_preferences(void *menu, dt_lib_module_t *self)
+void set_preferences(GMenu *menu, GActionGroup *action_group, dt_lib_module_t *self)
 {
-  GtkWidget *mi = gtk_menu_item_new_with_label(_("preferences..."));
-  g_signal_connect(G_OBJECT(mi), "activate", G_CALLBACK(_menuitem_preferences), self);
-  gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+  GSimpleAction *action = g_simple_action_new("preferences", NULL);
+  g_signal_connect(action, "activate", G_CALLBACK(_menuitem_preferences), self);
+  g_action_map_add_action(G_ACTION_MAP(action_group), G_ACTION(action));
+  g_menu_append(menu, _("preferences..."), "presets.preferences");
 }
 
 void gui_init(dt_lib_module_t *self)
@@ -1444,7 +1425,7 @@ void *legacy_params(dt_lib_module_t *self,
     if(strlen(buf) > 0)
     {
       buf += _build_tag(buf,
-                        "Xmp.xmpMM.PerservedFileName",
+                        "Xmp.xmpMM.PreservedFileName",
                         &metadata_tagnames[i],
                         &metadata_tagname_len[i],
                         &metadata_texts[i],

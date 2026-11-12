@@ -15,7 +15,6 @@
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
-#include "common/gdk_event_utils.h"
 /** this is the thumbnail class for the lighttable module.  */
 
 #include "common/extra_optimizations.h"
@@ -24,6 +23,7 @@
 
 #include "bauhaus/bauhaus.h"
 #include "common/collection.h"
+#include "common/colorlabels.h"
 #include "common/debug.h"
 #include "common/focus.h"
 #include "common/focus_peaking.h"
@@ -175,34 +175,25 @@ static void _image_update_group_tooltip(dt_thumbnail_t *thumb)
   }
 
   // and the other images
-  sqlite3_stmt *stmt;
-  // clang-format off
-  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
-                              "SELECT id, version, filename"
-                              " FROM main.images"
-                              " WHERE group_id = ?1", -1, &stmt,
-                              NULL);
-  // clang-format on
-  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, thumb->groupid);
-  while(sqlite3_step(stmt) == SQLITE_ROW)
+  GList *members = dt_grouping_get_members_info(thumb->groupid);
+  for(const GList *l = members; l; l = g_list_next(l))
   {
     nb++;
-    const dt_imgid_t id = sqlite3_column_int(stmt, 0);
-    const int v = sqlite3_column_int(stmt, 1);
+    const dt_grouping_member_t *m = l->data;
 
-    if(id != thumb->groupid)
+    if(m->id != thumb->groupid)
     {
-      if(id == thumb->imgid)
+      if(m->id == thumb->imgid)
         dt_util_str_cat(&tt, "\n\u2022 %s", _("current"));
       else
       {
-        dt_util_str_cat(&tt, "\n\u2022 %s", sqlite3_column_text(stmt, 2));
-        if(v > 0)
-          dt_util_str_cat(&tt, " v%d", v);
+        dt_util_str_cat(&tt, "\n\u2022 %s", m->filename);
+        if(m->version > 0)
+          dt_util_str_cat(&tt, " v%d", m->version);
       }
     }
   }
-  sqlite3_finalize(stmt);
+  g_list_free_full(members, dt_grouping_member_free);
 
   // and the number of grouped images
   gchar *ttf = g_strdup_printf("%d %s\n%s", nb, _("grouped images"), tt);
@@ -271,25 +262,18 @@ static void _image_get_infos(dt_thumbnail_t *thumb)
 
   // colorlabels
   thumb->colorlabels = 0;
-  DT_DEBUG_SQLITE3_CLEAR_BINDINGS(darktable.view_manager->statements.get_color);
-  DT_DEBUG_SQLITE3_RESET(darktable.view_manager->statements.get_color);
-  DT_DEBUG_SQLITE3_BIND_INT(darktable.view_manager->statements.get_color, 1, thumb->imgid);
-
-  while(sqlite3_step(darktable.view_manager->statements.get_color) == SQLITE_ROW)
-  {
-    const int col = sqlite3_column_int(darktable.view_manager->statements.get_color, 0);
-    // we reuse CPF_* flags, as we'll pass them to the paint fct after
-    if(col == 0)
-      thumb->colorlabels |= CPF_LABEL_RED;
-    else if(col == 1)
-      thumb->colorlabels |= CPF_LABEL_YELLOW;
-    else if(col == 2)
-      thumb->colorlabels |= CPF_LABEL_GREEN;
-    else if(col == 3)
-      thumb->colorlabels |= CPF_LABEL_BLUE;
-    else if(col == 4)
-      thumb->colorlabels |= CPF_LABEL_PURPLE;
-  }
+  const int labels = dt_colorlabels_get_labels(thumb->imgid);
+  // we reuse CPF_* flags, as we'll pass them to the paint fct after
+  if(labels & (1 << DT_COLORLABELS_RED))
+    thumb->colorlabels |= CPF_LABEL_RED;
+  if(labels & (1 << DT_COLORLABELS_YELLOW))
+    thumb->colorlabels |= CPF_LABEL_YELLOW;
+  if(labels & (1 << DT_COLORLABELS_GREEN))
+    thumb->colorlabels |= CPF_LABEL_GREEN;
+  if(labels & (1 << DT_COLORLABELS_BLUE))
+    thumb->colorlabels |= CPF_LABEL_BLUE;
+  if(labels & (1 << DT_COLORLABELS_PURPLE))
+    thumb->colorlabels |= CPF_LABEL_PURPLE;
   if(thumb->w_color)
   {
     GtkDarktableThumbnailBtn *btn = (GtkDarktableThumbnailBtn *)thumb->w_color;
@@ -300,14 +284,7 @@ static void _image_get_infos(dt_thumbnail_t *thumb)
   thumb->is_altered = dt_image_altered(thumb->imgid);
 
   // grouping
-  DT_DEBUG_SQLITE3_CLEAR_BINDINGS(darktable.view_manager->statements.get_grouped);
-  DT_DEBUG_SQLITE3_RESET(darktable.view_manager->statements.get_grouped);
-  DT_DEBUG_SQLITE3_BIND_INT(darktable.view_manager->statements.get_grouped,
-                            1, thumb->imgid);
-  DT_DEBUG_SQLITE3_BIND_INT(darktable.view_manager->statements.get_grouped,
-                            2, thumb->imgid);
-  thumb->is_grouped =
-    (sqlite3_step(darktable.view_manager->statements.get_grouped) == SQLITE_ROW);
+  thumb->is_grouped = dt_grouping_has_others(thumb->imgid);
 
   // grouping tooltip
   _image_update_group_tooltip(thumb);
@@ -452,7 +429,7 @@ static gboolean _event_cursor_draw(GtkWidget *widget,
   const double w_height = gtk_widget_get_allocated_height(widget);
   GtkStyleContext *context = gtk_widget_get_style_context(widget);
   GdkRGBA col;
-  gtk_style_context_lookup_color(context, "bg_color", &col);
+  gtk_style_context_get_color(context, gtk_widget_get_state_flags(widget), &col);
 
   cairo_set_source_rgba(cr, col.red, col.green, col.blue, col.alpha);
   cairo_line_to(cr, w_width, 0);
@@ -873,10 +850,13 @@ static gboolean _event_image_draw(GtkWidget *widget,
         _thumb_resize_overlays(thumb);
     }
 
-    // if we don't have the right size of the image now, we reload it again
+    // A smaller mipmap is a usable fallback while the requested level is
+    // loading.  Keep retrying so it can be replaced, but do not cover the
+    // displayed image with a permanent "working..." message when a surface
+    // is already available (notably when zooming a full preview to 100%).
     if(res != DT_VIEW_SURFACE_OK)
     {
-      thumb->busy = TRUE;
+      thumb->busy = (res != DT_VIEW_SURFACE_SMALLER || !thumb->img_surf);
       if(!thumb->expose_again_timeout_id)
         thumb->expose_again_timeout_id = g_timeout_add(250, _thumb_expose_again, thumb);
     }
@@ -1025,38 +1005,41 @@ static void _thumbs_show_overlays(dt_thumbnail_t *thumb)
   }
 }
 
-static gboolean _event_main_motion(GtkWidget *widget,
-                                   GdkEventMotion *event,
-                                   gpointer user_data)
+static void _event_main_motion_cb(GtkEventControllerMotion *controller,
+                                   gdouble x,
+                                   gdouble y,
+                                   dt_thumbnail_t *thumb)
 {
-  if(!user_data) return TRUE;
-  dt_thumbnail_t *thumb = (dt_thumbnail_t *)user_data;
+  if(!thumb) return;
   // first, we hide the block overlays after a delay if the mouse hasn't move
   _thumbs_show_overlays(thumb);
 
   if(!thumb->mouse_over && !thumb->disable_mouseover)
     dt_control_set_mouse_over_id(thumb->imgid);
-  return FALSE;
 }
 
-static gboolean _event_rating_press(GtkWidget *widget,
-                                    GdkEventButton *event,
-                                    gpointer user_data)
+static void _event_rating_press_cb(GtkGestureSingle *gesture,
+                                    gint n_press,
+                                    gdouble x,
+                                    gdouble y,
+                                    dt_thumbnail_t *thumb)
 {
-  return TRUE;
+  // claims the click via the gesture
 }
 
-static gboolean _event_rating_release(GtkWidget *widget,
-                                      GdkEventButton *event,
-                                      gpointer user_data)
+static void _event_rating_release_cb(GtkGestureSingle *gesture,
+                                      gint n_press,
+                                      gdouble x,
+                                      gdouble y,
+                                      dt_thumbnail_t *thumb)
 {
-  dt_thumbnail_t *thumb = (dt_thumbnail_t *)user_data;
+  GtkWidget *widget = dt_gui_get_widget(gesture);
   if(thumb->disable_actions)
-    return FALSE;
+    return;
   if(dtgtk_thumbnail_btn_is_hidden(widget))
-    return FALSE;
+    return;
 
-  if(dt_gdk_event_get_button(event) == GDK_BUTTON_PRIMARY && !thumb->moved)
+  if(!thumb->moved)
   {
     dt_view_image_over_t rating = DT_VIEW_DESERT;
     if(widget == thumb->w_reject)
@@ -1081,37 +1064,32 @@ static gboolean _event_rating_release(GtkWidget *widget,
                                  g_list_prepend(NULL, GINT_TO_POINTER(thumb->imgid)));
     }
   }
-  return TRUE;
 }
 
-static gboolean _event_grouping_release(GtkWidget *widget,
-                                        GdkEventButton *event,
-                                        gpointer user_data)
+static void _event_grouping_release_cb(GtkGestureSingle *gesture,
+                                        gint n_press,
+                                        gdouble x,
+                                        gdouble y,
+                                        dt_thumbnail_t *thumb)
 {
-  dt_thumbnail_t *thumb = (dt_thumbnail_t *)user_data;
+  GtkWidget *widget = dt_gui_get_widget(gesture);
   if(thumb->disable_actions)
-    return FALSE;
+    return;
   if(dtgtk_thumbnail_btn_is_hidden(widget))
-    return FALSE;
+    return;
 
-  if(dt_gdk_event_get_button(event) == GDK_BUTTON_PRIMARY && !thumb->moved)
+  if(!thumb->moved)
   {
+    const GdkModifierType state =
+      dt_gui_get_current_event_state(GTK_EVENT_CONTROLLER(gesture));
     //TODO: will succeed if either or *both* of Shift and Control are
     //pressed.  Do we want this?
-    if(dt_modifier_is(dt_gdk_event_get_state(event), GDK_SHIFT_MASK)
-       | dt_modifier_is(dt_gdk_event_get_state(event), GDK_CONTROL_MASK))
+    if(dt_modifier_is(state, GDK_SHIFT_MASK)
+       | dt_modifier_is(state, GDK_CONTROL_MASK))
     {
       // just add the whole group to the selection. TODO: make this
       // also work for collapsed groups.
-      sqlite3_stmt *stmt;
-      DT_DEBUG_SQLITE3_PREPARE_V2(
-          dt_database_get(darktable.db),
-          "INSERT OR IGNORE INTO main.selected_images (imgid)"
-          " SELECT id FROM main.images WHERE group_id = ?1", -1, &stmt,
-          NULL);
-      DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, thumb->groupid);
-      sqlite3_step(stmt);
-      sqlite3_finalize(stmt);
+      dt_grouping_select_members(thumb->groupid);
     }
     else if(!darktable.gui->grouping
             || thumb->groupid == darktable.gui->expanded_group_id)
@@ -1131,20 +1109,21 @@ static gboolean _event_grouping_release(GtkWidget *widget,
                                DT_COLLECTION_PROP_UNDEF,
                                NULL);
   }
-  return FALSE;
 }
 
-static gboolean _event_audio_release(GtkWidget *widget,
-                                     GdkEventButton *event,
-                                     gpointer user_data)
+static void _event_audio_release_cb(GtkGestureSingle *gesture,
+                                     gint n_press,
+                                     gdouble x,
+                                     gdouble y,
+                                     dt_thumbnail_t *thumb)
 {
-  dt_thumbnail_t *thumb = (dt_thumbnail_t *)user_data;
+  GtkWidget *widget = dt_gui_get_widget(gesture);
   if(thumb->disable_actions)
-    return FALSE;
+    return;
   if(dtgtk_thumbnail_btn_is_hidden(widget))
-    return FALSE;
+    return;
 
-  if(dt_gdk_event_get_button(event) == GDK_BUTTON_PRIMARY && !thumb->moved)
+  if(!thumb->moved)
   {
     gboolean start_audio = TRUE;
     if(darktable.view_manager->audio.audio_player_id != -1)
@@ -1160,7 +1139,6 @@ static gboolean _event_audio_release(GtkWidget *widget,
       dt_view_audio_start(darktable.view_manager, thumb->imgid);
     }
   }
-  return FALSE;
 }
 
 // this is called each time the images info change
@@ -1308,69 +1286,81 @@ static void _dt_mipmaps_updated_callback(gpointer instance,
   gtk_widget_queue_draw(thumb->w_main);
 }
 
-static gboolean _event_box_enter_leave(GtkWidget *widget,
-                                       GdkEventCrossing *event,
-                                       gpointer user_data)
+static void _event_box_enter_cb(GtkEventControllerMotion *controller,
+                                  gdouble x,
+                                  gdouble y,
+                                  dt_thumbnail_t *thumb)
 {
-  dt_thumbnail_t *thumb = (dt_thumbnail_t *)user_data;
+  GtkWidget *widget = dt_gui_get_widget(controller);
 
-  if(dt_gdk_event_get_type(event) == GDK_ENTER_NOTIFY && !thumb->disable_mouseover)
+  if(!thumb->disable_mouseover)
     dt_control_set_mouse_over_id(thumb->imgid);
 
-  _set_flag(widget, GTK_STATE_FLAG_PRELIGHT, (dt_gdk_event_get_type(event) == GDK_ENTER_NOTIFY));
-  _set_flag(thumb->w_image_box, GTK_STATE_FLAG_PRELIGHT,
-            (dt_gdk_event_get_type(event) == GDK_ENTER_NOTIFY));
-  return FALSE;
+  _set_flag(widget, GTK_STATE_FLAG_PRELIGHT, TRUE);
+  _set_flag(thumb->w_image_box, GTK_STATE_FLAG_PRELIGHT, TRUE);
 }
 
-static gboolean _event_image_enter_leave(GtkWidget *widget,
-                                         GdkEventCrossing *event,
-                                         gpointer user_data)
+static void _event_box_leave_cb(GtkEventControllerMotion *controller,
+                                 dt_thumbnail_t *thumb)
 {
-  dt_thumbnail_t *thumb = (dt_thumbnail_t *)user_data;
+  GtkWidget *widget = dt_gui_get_widget(controller);
 
-  if(dt_gdk_event_get_type(event) == GDK_ENTER_NOTIFY && !thumb->disable_mouseover)
+  _set_flag(widget, GTK_STATE_FLAG_PRELIGHT, FALSE);
+  _set_flag(thumb->w_image_box, GTK_STATE_FLAG_PRELIGHT, FALSE);
+}
+
+static void _event_image_enter_cb(GtkEventControllerMotion *controller,
+                                    gdouble x,
+                                    gdouble y,
+                                    dt_thumbnail_t *thumb)
+{
+  if(!thumb->disable_mouseover)
     dt_control_set_mouse_over_id(thumb->imgid);
 
-  _set_flag(thumb->w_image_box, GTK_STATE_FLAG_PRELIGHT,
-            (dt_gdk_event_get_type(event) == GDK_ENTER_NOTIFY));
-  return FALSE;
+  _set_flag(thumb->w_image_box, GTK_STATE_FLAG_PRELIGHT, TRUE);
 }
 
-static gboolean _event_btn_enter_leave(GtkWidget *widget,
-                                       GdkEventCrossing *event,
-                                       gpointer user_data)
+static void _event_image_leave_cb(GtkEventControllerMotion *controller,
+                                   dt_thumbnail_t *thumb)
 {
-  dt_thumbnail_t *thumb = (dt_thumbnail_t *)user_data;
-
-  if(dt_gdk_event_get_type(event) == GDK_ENTER_NOTIFY)
-  {
-    if(widget == thumb->w_reject)
-      darktable.control->element = DT_VIEW_REJECT;
-
-    if(thumb->disable_actions)
-      return TRUE;
-
-    if(!thumb->disable_mouseover)
-      dt_control_set_mouse_over_id(thumb->imgid);
-    _set_flag(thumb->w_image_box, GTK_STATE_FLAG_PRELIGHT, TRUE);
-    _thumb_update_tags_tooltip(thumb);
-  }
-  else if(dt_gdk_event_get_type(event) == GDK_LEAVE_NOTIFY)
-  {
-    if(widget == thumb->w_reject)
-      darktable.control->element = -1;
-  }
-
-  return FALSE;
+  _set_flag(thumb->w_image_box, GTK_STATE_FLAG_PRELIGHT, FALSE);
 }
 
-static gboolean _event_star_enter(GtkWidget *widget,
-                                  GdkEventCrossing *event,
-                                  gpointer user_data)
+static void _event_btn_enter_cb(GtkEventControllerMotion *controller,
+                                  gdouble x,
+                                  gdouble y,
+                                  dt_thumbnail_t *thumb)
 {
-  dt_thumbnail_t *thumb = (dt_thumbnail_t *)user_data;
-  if(thumb->disable_actions) return TRUE;
+  GtkWidget *widget = dt_gui_get_widget(controller);
+
+  if(widget == thumb->w_reject)
+    darktable.control->element = DT_VIEW_REJECT;
+
+  if(thumb->disable_actions)
+    return;
+
+  if(!thumb->disable_mouseover)
+    dt_control_set_mouse_over_id(thumb->imgid);
+  _set_flag(thumb->w_image_box, GTK_STATE_FLAG_PRELIGHT, TRUE);
+  _thumb_update_tags_tooltip(thumb);
+}
+
+static void _event_btn_leave_cb(GtkEventControllerMotion *controller,
+                                 dt_thumbnail_t *thumb)
+{
+  GtkWidget *widget = dt_gui_get_widget(controller);
+
+  if(widget == thumb->w_reject)
+    darktable.control->element = -1;
+}
+
+static void _event_star_enter_cb(GtkEventControllerMotion *controller,
+                                   gdouble x,
+                                   gdouble y,
+                                   dt_thumbnail_t *thumb)
+{
+  GtkWidget *widget = dt_gui_get_widget(controller);
+  if(thumb->disable_actions) return;
 
   if(!thumb->disable_mouseover)
     dt_control_set_mouse_over_id(thumb->imgid);
@@ -1390,21 +1380,18 @@ static gboolean _event_star_enter(GtkWidget *widget,
       pre = FALSE;
     }
   }
-  return TRUE;
 }
-static gboolean _event_star_leave(GtkWidget *widget,
-                                  GdkEventCrossing *event,
-                                  gpointer user_data)
-{
-  dt_thumbnail_t *thumb = (dt_thumbnail_t *)user_data;
 
-  if(thumb->disable_actions) return TRUE;
+static void _event_star_leave_cb(GtkEventControllerMotion *controller,
+                                  dt_thumbnail_t *thumb)
+{
+
+  if(thumb->disable_actions) return;
   for(int i = 0; i < MAX_STARS; i++)
   {
     _set_flag(thumb->w_stars[i], GTK_STATE_FLAG_PRELIGHT, FALSE);
     gtk_widget_queue_draw(thumb->w_stars[i]);
   }
-  return TRUE;
 }
 
 // we only want to specify that the mouse is hovereing the thumbnail
@@ -1415,7 +1402,14 @@ static gboolean _event_main_drag_motion(GtkWidget *widget,
                                         const guint time,
                                         gpointer user_data)
 {
-  _event_main_motion(widget, NULL, user_data);
+  if(user_data)
+  {
+    dt_thumbnail_t *thumb = (dt_thumbnail_t *)user_data;
+    _thumbs_show_overlays(thumb);
+
+    if(!thumb->mouse_over && !thumb->disable_mouseover)
+      dt_control_set_mouse_over_id(thumb->imgid);
+  }
   return TRUE;
 }
 
@@ -1476,14 +1470,8 @@ GtkWidget *dt_thumbnail_create_widget(dt_thumbnail_t *thumb,
 
     // the background
     thumb->w_back = gtk_event_box_new();
-    gtk_widget_set_events(thumb->w_back,
-                          GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK
-                          | GDK_STRUCTURE_MASK
-                          | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK
-                          | GDK_POINTER_MOTION_MASK);
     gtk_widget_set_name(thumb->w_back, "thumb-back");
-    g_signal_connect(G_OBJECT(thumb->w_back), "motion-notify-event",
-                     G_CALLBACK(_event_main_motion), thumb);
+    dt_gui_connect_motion(thumb->w_back, _event_main_motion_cb, NULL, NULL, thumb);
     gtk_widget_show(thumb->w_back);
     gtk_container_add(GTK_CONTAINER(thumb->w_main), thumb->w_back);
 
@@ -1509,16 +1497,7 @@ GtkWidget *dt_thumbnail_create_widget(dt_thumbnail_t *thumb,
     GtkWidget *evt_image = gtk_event_box_new();
     gtk_widget_set_valign(evt_image, GTK_ALIGN_FILL);
     gtk_widget_set_halign(evt_image, GTK_ALIGN_FILL);
-    gtk_widget_set_events(evt_image, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK
-                          | GDK_STRUCTURE_MASK
-                          | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK
-                          | GDK_POINTER_MOTION_MASK);
-    g_signal_connect(G_OBJECT(evt_image), "motion-notify-event",
-                     G_CALLBACK(_event_main_motion), thumb);
-    g_signal_connect(G_OBJECT(evt_image), "enter-notify-event",
-                     G_CALLBACK(_event_image_enter_leave), thumb);
-    g_signal_connect(G_OBJECT(evt_image), "leave-notify-event",
-                     G_CALLBACK(_event_image_enter_leave), thumb);
+    dt_gui_connect_motion(evt_image, _event_main_motion_cb, _event_image_enter_cb, _event_image_leave_cb, thumb);
     gtk_widget_show(evt_image);
     gtk_overlay_add_overlay(GTK_OVERLAY(thumb->w_image_box), evt_image);
     thumb->w_image = gtk_drawing_area_new();
@@ -1526,18 +1505,9 @@ GtkWidget *dt_thumbnail_create_widget(dt_thumbnail_t *thumb,
     gtk_widget_set_valign(thumb->w_image, GTK_ALIGN_CENTER);
     gtk_widget_set_halign(thumb->w_image, GTK_ALIGN_CENTER);
     // the size will be defined at the end, inside dt_thumbnail_resize
-    gtk_widget_set_events(thumb->w_image, GDK_BUTTON_PRESS_MASK
-                          | GDK_BUTTON_RELEASE_MASK | GDK_STRUCTURE_MASK
-                          | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK
-                          | GDK_POINTER_MOTION_MASK);
     g_signal_connect(G_OBJECT(thumb->w_image), "draw",
                      G_CALLBACK(_event_image_draw), thumb);
-    g_signal_connect(G_OBJECT(thumb->w_image), "motion-notify-event",
-                     G_CALLBACK(_event_main_motion), thumb);
-    g_signal_connect(G_OBJECT(thumb->w_image), "enter-notify-event",
-                     G_CALLBACK(_event_image_enter_leave), thumb);
-    g_signal_connect(G_OBJECT(thumb->w_image), "leave-notify-event",
-                     G_CALLBACK(_event_image_enter_leave), thumb);
+    dt_gui_connect_motion(thumb->w_image, _event_main_motion_cb, _event_image_enter_cb, _event_image_leave_cb, thumb);
     g_signal_connect(G_OBJECT(thumb->w_image), "style-updated",
                      G_CALLBACK(_event_image_style_updated), thumb);
     gtk_widget_show(thumb->w_image);
@@ -1561,12 +1531,7 @@ GtkWidget *dt_thumbnail_create_widget(dt_thumbnail_t *thumb,
     // the infos background
     thumb->w_bottom_eb = gtk_event_box_new();
     gtk_widget_set_name(thumb->w_bottom_eb, "thumb-bottom");
-    g_signal_connect(G_OBJECT(thumb->w_bottom_eb), "enter-notify-event",
-                     G_CALLBACK(_event_box_enter_leave),
-                     thumb);
-    g_signal_connect(G_OBJECT(thumb->w_bottom_eb), "leave-notify-event",
-                     G_CALLBACK(_event_box_enter_leave),
-                     thumb);
+    dt_gui_connect_motion(thumb->w_bottom_eb, NULL, _event_box_enter_cb, _event_box_leave_cb, thumb);
     gtk_widget_set_valign(thumb->w_bottom_eb, GTK_ALIGN_END);
     gtk_widget_set_halign(thumb->w_bottom_eb, GTK_ALIGN_CENTER);
     gtk_widget_show(thumb->w_bottom_eb);
@@ -1600,29 +1565,16 @@ GtkWidget *dt_thumbnail_create_widget(dt_thumbnail_t *thumb,
     gtk_widget_set_valign(thumb->w_reject, GTK_ALIGN_END);
     gtk_widget_set_halign(thumb->w_reject, GTK_ALIGN_START);
     gtk_widget_show(thumb->w_reject);
-    g_signal_connect(G_OBJECT(thumb->w_reject), "button-press-event",
-                     G_CALLBACK(_event_rating_press), thumb);
-    g_signal_connect(G_OBJECT(thumb->w_reject), "button-release-event",
-                     G_CALLBACK(_event_rating_release), thumb);
-    g_signal_connect(G_OBJECT(thumb->w_reject), "enter-notify-event",
-                     G_CALLBACK(_event_btn_enter_leave), thumb);
-    g_signal_connect(G_OBJECT(thumb->w_reject), "leave-notify-event",
-                     G_CALLBACK(_event_btn_enter_leave), thumb);
+    dt_gui_connect_click(thumb->w_reject, _event_rating_press_cb, _event_rating_release_cb, thumb);
+    dt_gui_connect_motion(thumb->w_reject, NULL, _event_btn_enter_cb, _event_btn_leave_cb, thumb);
     gtk_overlay_add_overlay(GTK_OVERLAY(overlays_parent), thumb->w_reject);
 
     // the stars
     for(int i = 0; i < MAX_STARS; i++)
     {
       thumb->w_stars[i] = dtgtk_thumbnail_btn_new(dtgtk_cairo_paint_star, 0, NULL);
-      g_signal_connect(G_OBJECT(thumb->w_stars[i]), "enter-notify-event",
-                       G_CALLBACK(_event_star_enter), thumb);
-      g_signal_connect(G_OBJECT(thumb->w_stars[i]), "leave-notify-event",
-                       G_CALLBACK(_event_star_leave), thumb);
-      g_signal_connect(G_OBJECT(thumb->w_stars[i]), "button-press-event",
-                       G_CALLBACK(_event_rating_press), thumb);
-      g_signal_connect(G_OBJECT(thumb->w_stars[i]), "button-release-event",
-                       G_CALLBACK(_event_rating_release),
-                       thumb);
+      dt_gui_connect_click(thumb->w_stars[i], _event_rating_press_cb, _event_rating_release_cb, thumb);
+      dt_gui_connect_motion(thumb->w_stars[i], NULL, _event_star_enter_cb, _event_star_leave_cb, thumb);
       gtk_widget_set_name(thumb->w_stars[i], "thumb-star");
       dt_action_define(&darktable.control->actions_thumb, NULL, "rating",
                        thumb->w_stars[i], &dt_action_def_rating);
@@ -1641,10 +1593,7 @@ GtkWidget *dt_thumbnail_create_widget(dt_thumbnail_t *thumb,
     gtk_widget_set_valign(thumb->w_color, GTK_ALIGN_END);
     gtk_widget_set_halign(thumb->w_color, GTK_ALIGN_END);
     gtk_widget_set_no_show_all(thumb->w_color, TRUE);
-    g_signal_connect(G_OBJECT(thumb->w_color), "enter-notify-event",
-                     G_CALLBACK(_event_btn_enter_leave), thumb);
-    g_signal_connect(G_OBJECT(thumb->w_color), "leave-notify-event",
-                     G_CALLBACK(_event_btn_enter_leave), thumb);
+    dt_gui_connect_motion(thumb->w_color, NULL, _event_btn_enter_cb, _event_btn_leave_cb, thumb);
     gtk_overlay_add_overlay(GTK_OVERLAY(overlays_parent), thumb->w_color);
 
     // the local copy indicator
@@ -1654,12 +1603,7 @@ GtkWidget *dt_thumbnail_create_widget(dt_thumbnail_t *thumb,
     gtk_widget_set_valign(thumb->w_local_copy, GTK_ALIGN_START);
     gtk_widget_set_halign(thumb->w_local_copy, GTK_ALIGN_END);
     gtk_widget_set_no_show_all(thumb->w_local_copy, TRUE);
-    g_signal_connect(G_OBJECT(thumb->w_local_copy), "enter-notify-event",
-                     G_CALLBACK(_event_btn_enter_leave),
-                     thumb);
-    g_signal_connect(G_OBJECT(thumb->w_local_copy), "leave-notify-event",
-                     G_CALLBACK(_event_btn_enter_leave),
-                     thumb);
+    dt_gui_connect_motion(thumb->w_local_copy, NULL, _event_btn_enter_cb, _event_btn_leave_cb, thumb);
     gtk_overlay_add_overlay(GTK_OVERLAY(overlays_parent), thumb->w_local_copy);
 
     // the altered icon
@@ -1668,10 +1612,7 @@ GtkWidget *dt_thumbnail_create_widget(dt_thumbnail_t *thumb,
     gtk_widget_set_valign(thumb->w_altered, GTK_ALIGN_START);
     gtk_widget_set_halign(thumb->w_altered, GTK_ALIGN_END);
     gtk_widget_set_no_show_all(thumb->w_altered, TRUE);
-    g_signal_connect(G_OBJECT(thumb->w_altered), "enter-notify-event",
-                     G_CALLBACK(_event_btn_enter_leave), thumb);
-    g_signal_connect(G_OBJECT(thumb->w_altered), "leave-notify-event",
-                     G_CALLBACK(_event_btn_enter_leave), thumb);
+    dt_gui_connect_motion(thumb->w_altered, NULL, _event_btn_enter_cb, _event_btn_leave_cb, thumb);
     gtk_overlay_add_overlay(GTK_OVERLAY(overlays_parent), thumb->w_altered);
 
     // the tags icon
@@ -1680,21 +1621,14 @@ GtkWidget *dt_thumbnail_create_widget(dt_thumbnail_t *thumb,
     gtk_widget_set_valign(thumb->w_tags, GTK_ALIGN_START);
     gtk_widget_set_halign(thumb->w_tags, GTK_ALIGN_END);
     gtk_widget_set_no_show_all(thumb->w_tags, TRUE);
-    g_signal_connect(G_OBJECT(thumb->w_tags), "enter-notify-event",
-                     G_CALLBACK(_event_btn_enter_leave), thumb);
-    g_signal_connect(G_OBJECT(thumb->w_tags), "leave-notify-event",
-                     G_CALLBACK(_event_btn_enter_leave), thumb);
+    dt_gui_connect_motion(thumb->w_tags, NULL, _event_btn_enter_cb, _event_btn_leave_cb, thumb);
     gtk_overlay_add_overlay(GTK_OVERLAY(overlays_parent), thumb->w_tags);
 
     // the group bouton
     thumb->w_group = dtgtk_thumbnail_btn_new(dtgtk_cairo_paint_grouping, 0, NULL);
     gtk_widget_set_name(thumb->w_group, "thumb-group-audio");
-    g_signal_connect(G_OBJECT(thumb->w_group), "button-release-event",
-                     G_CALLBACK(_event_grouping_release), thumb);
-    g_signal_connect(G_OBJECT(thumb->w_group), "enter-notify-event",
-                     G_CALLBACK(_event_btn_enter_leave), thumb);
-    g_signal_connect(G_OBJECT(thumb->w_group), "leave-notify-event",
-                     G_CALLBACK(_event_btn_enter_leave), thumb);
+    dt_gui_connect_click(thumb->w_group, _event_rating_press_cb, _event_grouping_release_cb, thumb);
+    dt_gui_connect_motion(thumb->w_group, NULL, _event_btn_enter_cb, _event_btn_leave_cb, thumb);
     gtk_widget_set_valign(thumb->w_group, GTK_ALIGN_START);
     gtk_widget_set_halign(thumb->w_group, GTK_ALIGN_END);
     gtk_widget_set_no_show_all(thumb->w_group, TRUE);
@@ -1703,12 +1637,8 @@ GtkWidget *dt_thumbnail_create_widget(dt_thumbnail_t *thumb,
     // the sound icon
     thumb->w_audio = dtgtk_thumbnail_btn_new(dtgtk_cairo_paint_audio, 0, NULL);
     gtk_widget_set_name(thumb->w_audio, "thumb-group-audio");
-    g_signal_connect(G_OBJECT(thumb->w_audio), "button-release-event",
-                     G_CALLBACK(_event_audio_release), thumb);
-    g_signal_connect(G_OBJECT(thumb->w_audio), "enter-notify-event",
-                     G_CALLBACK(_event_btn_enter_leave), thumb);
-    g_signal_connect(G_OBJECT(thumb->w_audio), "leave-notify-event",
-                     G_CALLBACK(_event_btn_enter_leave), thumb);
+    dt_gui_connect_click(thumb->w_audio, _event_rating_press_cb, _event_audio_release_cb, thumb);
+    dt_gui_connect_motion(thumb->w_audio, NULL, _event_btn_enter_cb, _event_btn_leave_cb, thumb);
     gtk_widget_set_valign(thumb->w_audio, GTK_ALIGN_START);
     gtk_widget_set_halign(thumb->w_audio, GTK_ALIGN_END);
     gtk_widget_set_no_show_all(thumb->w_audio, TRUE);
@@ -1716,8 +1646,7 @@ GtkWidget *dt_thumbnail_create_widget(dt_thumbnail_t *thumb,
 
     // the zoom indicator
     thumb->w_zoom_eb = gtk_event_box_new();
-    g_signal_connect(G_OBJECT(thumb->w_zoom_eb), "enter-notify-event",
-                     G_CALLBACK(_event_btn_enter_leave), thumb);
+    dt_gui_connect_motion(thumb->w_zoom_eb, NULL, _event_btn_enter_cb, NULL, thumb);
     gtk_widget_set_name(thumb->w_zoom_eb, "thumb-zoom");
     gtk_widget_set_valign(thumb->w_zoom_eb, GTK_ALIGN_START);
     gtk_widget_set_halign(thumb->w_zoom_eb, GTK_ALIGN_START);
@@ -1906,6 +1835,8 @@ static void _thumb_resize_overlays(dt_thumbnail_t *thumb)
     gtk_widget_set_margin_top(thumb->w_bottom, thumb->img_margin->bottom);
     gtk_widget_set_valign(thumb->w_bottom_eb, GTK_ALIGN_END);
     gtk_widget_set_halign(thumb->w_bottom_eb, GTK_ALIGN_CENTER);
+    // margins set by the other overlay layout must be cleared, see dt_thumbnail_set_overlay()
+    gtk_widget_set_margin_top(thumb->w_bottom_eb, 0);
     gtk_widget_set_margin_start(thumb->w_bottom_eb, 0);
 
     // reject icon
@@ -1916,6 +1847,7 @@ static void _thumb_resize_overlays(dt_thumbnail_t *thumb)
     // align on the left of the thumb
     gtk_widget_set_margin_start(thumb->w_reject, pos);
     gtk_widget_set_margin_bottom(thumb->w_reject, margin_b_icons);
+    gtk_widget_set_margin_top(thumb->w_reject, 0);
 
     // stars
     for(int i = 0; i < MAX_STARS; i++)
@@ -1923,6 +1855,7 @@ static void _thumb_resize_overlays(dt_thumbnail_t *thumb)
       gtk_widget_set_size_request(thumb->w_stars[i], icon_size, icon_size);
       gtk_widget_set_valign(thumb->w_stars[i], GTK_ALIGN_END);
       gtk_widget_set_margin_bottom(thumb->w_stars[i], margin_b_icons);
+      gtk_widget_set_margin_top(thumb->w_stars[i], 0);
       gtk_widget_set_margin_start(
           thumb->w_stars[i],
           thumb->img_margin->left
@@ -1936,6 +1869,7 @@ static void _thumb_resize_overlays(dt_thumbnail_t *thumb)
     gtk_widget_set_valign(thumb->w_color, GTK_ALIGN_END);
     gtk_widget_set_halign(thumb->w_color, GTK_ALIGN_START);
     gtk_widget_set_margin_bottom(thumb->w_color, margin_b_icons);
+    gtk_widget_set_margin_top(thumb->w_color, 0);
     pos = width - thumb->img_margin->right - icon_size + icon_size * 0.125;
     // align on the right
     gtk_widget_set_margin_start(thumb->w_color, pos);
@@ -1944,30 +1878,36 @@ static void _thumb_resize_overlays(dt_thumbnail_t *thumb)
     _set_flag(thumb->w_local_copy, GTK_STATE_FLAG_ACTIVE, FALSE);
     gtk_widget_set_size_request(thumb->w_local_copy, 1.618 * r1, 1.618 * r1);
     gtk_widget_set_halign(thumb->w_local_copy, GTK_ALIGN_END);
+    gtk_widget_set_margin_top(thumb->w_local_copy, 0);
+    gtk_widget_set_margin_start(thumb->w_local_copy, 0);
 
     // the altered icon
     gtk_widget_set_size_request(thumb->w_altered, 2.0 * r1, 2.0 * r1);
     gtk_widget_set_halign(thumb->w_altered, GTK_ALIGN_END);
     gtk_widget_set_margin_top(thumb->w_altered, thumb->img_margin->top);
     gtk_widget_set_margin_end(thumb->w_altered, thumb->img_margin->right);
+    gtk_widget_set_margin_start(thumb->w_altered, 0);
 
     // the tags icon
     gtk_widget_set_size_request(thumb->w_tags, 2.0 * r1, 2.0 * r1);
     gtk_widget_set_halign(thumb->w_tags, GTK_ALIGN_END);
     gtk_widget_set_margin_top(thumb->w_tags, thumb->img_margin->top);
     gtk_widget_set_margin_end(thumb->w_tags, thumb->img_margin->right + 2.5 * r1);
+    gtk_widget_set_margin_start(thumb->w_tags, 0);
 
     // the group bouton
     gtk_widget_set_size_request(thumb->w_group, 2.0 * r1, 2.0 * r1);
     gtk_widget_set_halign(thumb->w_group, GTK_ALIGN_END);
     gtk_widget_set_margin_top(thumb->w_group, thumb->img_margin->top);
     gtk_widget_set_margin_end(thumb->w_group, thumb->img_margin->right + 5.0 * r1);
+    gtk_widget_set_margin_start(thumb->w_group, 0);
 
     // the sound icon
     gtk_widget_set_size_request(thumb->w_audio, 2.0 * r1, 2.0 * r1);
     gtk_widget_set_halign(thumb->w_audio, GTK_ALIGN_END);
     gtk_widget_set_margin_top(thumb->w_audio, thumb->img_margin->top);
     gtk_widget_set_margin_end(thumb->w_audio, thumb->img_margin->right + 7.5 * r1);
+    gtk_widget_set_margin_start(thumb->w_audio, 0);
 
     // the filmstrip cursor
     gtk_widget_set_size_request(thumb->w_cursor, 6.0 * r1, 3.0 * r1);
@@ -2046,6 +1986,8 @@ static void _thumb_resize_overlays(dt_thumbnail_t *thumb)
     gtk_widget_set_margin_start(thumb->w_reject,
                                 padding - icon_size / 8.0 + border_l + px);
     gtk_widget_set_margin_top(thumb->w_reject, line2 + py);
+    // margins set by the other overlay layout must be cleared, see dt_thumbnail_set_overlay()
+    gtk_widget_set_margin_bottom(thumb->w_reject, 0);
     // stars
     for(int i = 0; i < MAX_STARS; i++)
     {
@@ -2055,6 +1997,7 @@ static void _thumb_resize_overlays(dt_thumbnail_t *thumb)
       gtk_widget_set_margin_start
         (thumb->w_stars[i],
          padding - icon_size / 8.0 + border_l + r1 + (i + 1) * 3.0 * r1 + px);
+      gtk_widget_set_margin_bottom(thumb->w_stars[i], 0);
     }
     // the color labels
     gtk_widget_set_size_request(thumb->w_color, icon_size, icon_size);
@@ -2064,6 +2007,7 @@ static void _thumb_resize_overlays(dt_thumbnail_t *thumb)
     gtk_widget_set_margin_start
       (thumb->w_color,
        padding - icon_size / 8.0 + border_l + 2.0 * r1 + (MAX_STARS + 1) * 3.0 * r1 + px);
+    gtk_widget_set_margin_bottom(thumb->w_color, 0);
     // the local copy indicator
     _set_flag(thumb->w_local_copy, GTK_STATE_FLAG_ACTIVE, TRUE);
     gtk_widget_set_size_request(thumb->w_local_copy, icon_size2, icon_size2);
@@ -2075,21 +2019,25 @@ static void _thumb_resize_overlays(dt_thumbnail_t *thumb)
     gtk_widget_set_halign(thumb->w_altered, GTK_ALIGN_START);
     gtk_widget_set_margin_top(thumb->w_altered, line3 + py);
     gtk_widget_set_margin_start(thumb->w_altered, 10.0 * r1 + px);
+    gtk_widget_set_margin_end(thumb->w_altered, 0);
     // the tags icon
     gtk_widget_set_size_request(thumb->w_tags, icon_size2, icon_size2);
     gtk_widget_set_halign(thumb->w_tags, GTK_ALIGN_START);
     gtk_widget_set_margin_top(thumb->w_tags, line3 + py);
     gtk_widget_set_margin_start(thumb->w_tags, 7.0 * r1 + px);
+    gtk_widget_set_margin_end(thumb->w_tags, 0);
     // the group bouton
     gtk_widget_set_size_request(thumb->w_group, icon_size2, icon_size2);
     gtk_widget_set_halign(thumb->w_group, GTK_ALIGN_START);
     gtk_widget_set_margin_top(thumb->w_group, line3 + py);
     gtk_widget_set_margin_start(thumb->w_group, 4.0 * r1 + px);
+    gtk_widget_set_margin_end(thumb->w_group, 0);
     // the sound icon
     gtk_widget_set_size_request(thumb->w_audio, icon_size2, icon_size2);
     gtk_widget_set_halign(thumb->w_audio, GTK_ALIGN_START);
     gtk_widget_set_margin_top(thumb->w_audio, line3 + py);
     gtk_widget_set_margin_start(thumb->w_audio, r1 + px);
+    gtk_widget_set_margin_end(thumb->w_audio, 0);
     // the zoomming indicator
     gtk_widget_set_margin_top(thumb->w_zoom_eb, line3 + py);
     gtk_widget_set_margin_start(thumb->w_zoom_eb, 18.0 * r1 + px);
@@ -2456,6 +2404,7 @@ void dt_thumbnail_reload_infos(dt_thumbnail_t *thumb)
   {
     if(thumb->over != DT_THUMBNAIL_OVERLAYS_NONE)
     {
+      g_free(thumb->filename);
       thumb->filename = g_strdup(img->filename);
       thumb->has_audio = (img->flags & DT_IMAGE_HAS_WAV);
       thumb->has_localcopy = (img->flags & DT_IMAGE_LOCAL_COPY);
@@ -2469,12 +2418,17 @@ void dt_thumbnail_reload_infos(dt_thumbnail_t *thumb)
      || thumb->over == DT_THUMBNAIL_OVERLAYS_HOVER_BLOCK)
     _thumb_update_extended_infos_line(thumb);
 
-  // we read all other infos
+  // Always refresh the rating (and its greyed/rejected CSS class): when a
+  // thumbnail widget is reused for a different image while panning the
+  // zoomable lighttable, skipping this leaves the previous image's reject
+  // class in place and unrelated images look greyed out.  _image_get_infos()
+  // is safe when overlays are off -- it refreshes the rating and returns
+  // early -- only the on-screen overlay icons are gated on the overlay mode.
+  _image_get_infos(thumb);
+  // reused widgets keep the previous image's active flag.
+  _dt_active_images_callback(NULL, thumb);
   if(thumb->over != DT_THUMBNAIL_OVERLAYS_NONE)
-  {
-    _image_get_infos(thumb);
     _thumb_update_icons(thumb);
-  }
 
   _thumb_write_extension(thumb);
 

@@ -18,6 +18,7 @@
 
 #include "control/conf.h"
 #include "control/control.h"
+#include "common/gdk_event_utils.h"
 #include "common/imagebuf.h"
 #include "develop/blend.h"
 #include "develop/imageop.h"
@@ -26,6 +27,7 @@
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
 #include "iop/iop_api.h"
+
 #include <gtk/gtk.h>
 #include <stdlib.h>
 
@@ -328,15 +330,19 @@ static gboolean _add_shape(GtkWidget *widget,
   return FALSE;
 }
 
-static gboolean _add_shape_callback(GtkWidget *widget,
-                                    GdkEventButton *e,
-                                    dt_iop_module_t *self)
+static void _add_shape_callback(GtkGestureSingle *gesture,
+                                 int n_press,
+                                 double x,
+                                 double y,
+                                 dt_iop_module_t *self)
 {
-  DT_GUARD_GUI_UPDATE(FALSE);
+  if(dt_atomic_get_int(&darktable.gui->reset) != 0) return;
 
+  GtkWidget *widget = dt_gui_get_widget(gesture);
   const dt_iop_spots_gui_data_t *g = self->gui_data;
 
-  const gboolean creation_continuous = dt_modifier_is(e->state, GDK_CONTROL_MASK);
+  const gboolean creation_continuous =
+    dt_modifier_is(dt_gui_current_state(gesture), GDK_CONTROL_MASK);
 
   _add_shape(widget, creation_continuous, self);
 
@@ -346,21 +352,21 @@ static gboolean _add_shape_callback(GtkWidget *widget,
                                _shape_is_being_added(self, DT_MASKS_ELLIPSE));
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_path),
                                _shape_is_being_added(self, DT_MASKS_PATH));
-
-  return TRUE;
 }
 
-static gboolean _edit_masks(GtkWidget *widget,
-                            GdkEventButton *e,
-                            dt_iop_module_t *self)
+static void _edit_masks(GtkGestureSingle *gesture,
+                          int n_press,
+                          double x,
+                          double y,
+                          dt_iop_module_t *self)
 {
-  DT_GUARD_GUI_UPDATE(FALSE);
+  if(dt_atomic_get_int(&darktable.gui->reset) != 0) return;
 
   // if we don't have the focus, request for it and quit, gui_focus() do the rest
   if(darktable.develop->gui_module != self)
   {
     dt_iop_request_focus(self);
-    return FALSE;
+    return;
   }
 
   dt_iop_gui_blend_data_t *bd = self->blend_data;
@@ -408,8 +414,6 @@ static gboolean _edit_masks(GtkWidget *widget,
   DT_LEAVE_GUI_UPDATE();
 
   dt_control_queue_redraw_center();
-
-  return TRUE;
 }
 
 static gboolean masks_form_is_in_roi(dt_iop_module_t *self,
@@ -564,13 +568,13 @@ static int masks_get_delta(dt_iop_module_t *self,
   return res;
 }
 
-void _process(dt_iop_module_t *self,
-              dt_dev_pixelpipe_iop_t *piece,
-              const float *const in,
-              float *const out,
-              const dt_iop_roi_t *const roi_in,
-              const dt_iop_roi_t *const roi_out,
-              const int ch)
+static void _process(dt_iop_module_t *self,
+                     dt_dev_pixelpipe_iop_t *piece,
+                     const float *const in,
+                     float *const out,
+                     const dt_iop_roi_t *const roi_in,
+                     const dt_iop_roi_t *const roi_out,
+                     const int ch)
 {
   dt_iop_spots_params_t *d = piece->data;
   dt_develop_blend_params_t *bp = piece->blendop_data;

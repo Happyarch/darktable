@@ -27,3 +27,10 @@ CMakeLists.txt.user
 workspace/
 cmake-build-debug/
 .idea/
+AppDir/
+
+# personal, per-project agent instructions (see AGENTS.md)
+AGENTS.local.md
+
+# cache directories generated for Python tools
+__pycache__/

@@ -145,7 +145,6 @@ if(WIN32)
   set(USE_COLORD OFF)
   set(USE_KWALLET OFF)
   set(BUILD_CMSTEST OFF)
-  set(BUILD_PRINT OFF)
   set(TESTBUILD_OPENCL_PROGRAMS OFF)
   if(BUILD_MSYS2_INSTALL)
     add_definitions(-DMSYS2_INSTALL)
@@ -286,6 +285,9 @@ endif(VALIDATE_APPDATA_FILE)
 if(TESTBUILD_OPENCL_PROGRAMS)
   set(TESTBUILD_OPENCL_PROGRAMS OFF)
 
+  # LLVM's Findzstd.cmake defines only some of zstd's targets, which makes a
+  # later find_package(zstd CONFIG) (via OpenEXR) fail; define them all first
+  find_package(zstd CONFIG QUIET)
   find_package(LLVM CONFIG)
 
   if(LLVM_FOUND)
@@ -332,16 +334,6 @@ if(USE_OPENCL AND TESTBUILD_OPENCL_PROGRAMS)
 elseif(USE_OPENCL)
   message(STATUS "Test-compilation of OpenCL programs is disabled.")
 endif()
-
-# we need jsonschema to check noiseprofiles.json
-find_program(jsonschema_BIN jsonschema)
-if(${jsonschema_BIN} STREQUAL "jsonschema_BIN-NOTFOUND")
-  message(STATUS "Missing jsonschema, problems in noiseprofiles.json might go unnoticed")
-  set(VALIDATE_JSON 0)
-else(${jsonschema_BIN} STREQUAL "jsonschema_BIN-NOTFOUND")
-  message(STATUS "Found jsonschema")
-  set(VALIDATE_JSON 1)
-endif(${jsonschema_BIN} STREQUAL "jsonschema_BIN-NOTFOUND")
 
 # we need an XSLT interpreter to generate preferences_gen.h and darktablerc
 find_program(Xsltproc_BIN xsltproc)
@@ -428,6 +420,15 @@ endif()
 
 if(BUILD_TESTING)
   find_package(cmocka 1.1.0 CONFIG REQUIRED)
+  # cmocka 1.x's config exports a bare "cmocka" target; 2.x exports only the
+  # namespaced "cmocka::cmocka". Alias one to the other so test CMakeLists can
+  # name either and build against both versions -- without this, every
+  # add_cmocka_test() saying plain "cmocka" fails to link on cmocka 2.x.
+  if(TARGET cmocka::cmocka AND NOT TARGET cmocka)
+    add_library(cmocka ALIAS cmocka::cmocka)
+  elseif(TARGET cmocka AND NOT TARGET cmocka::cmocka)
+    add_library(cmocka::cmocka ALIAS cmocka)
+  endif()
   include(AddCMockaTest)
   include(AddCMockaMockTest)
   include_directories(${CMOCKA_INCLUDE_DIR} include)

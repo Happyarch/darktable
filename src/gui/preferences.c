@@ -98,12 +98,16 @@ static void tree_row_activated_presets(GtkTreeView *tree,
                                        gpointer data);
 static void tree_selection_changed(GtkTreeSelection *selection,
                                    gpointer data);
-static gboolean tree_key_press(GtkWidget *widget,
-                               GdkEventKey *event,
-                               gpointer data);
-static gboolean tree_key_press_presets(GtkWidget *widget,
-                                       GdkEventKey *event,
-                                       gpointer data);
+static gboolean _search_key_pressed(GtkEventControllerKey *controller,
+                                    guint keyval,
+                                    guint keycode,
+                                    GdkModifierType state,
+                                    GtkWidget *search_entry);
+static gboolean _delete_preset_key_pressed(GtkEventControllerKey *controller,
+                                           guint keyval,
+                                           guint keycode,
+                                           GdkModifierType state,
+                                           GtkTreeStore *model);
 
 static GtkWidget *_preferences_dialog;
 
@@ -206,6 +210,51 @@ static void use_sys_font_callback(GtkWidget *widget,
   reload_ui_last_theme();
 }
 
+static void use_rounded_header_callback(GtkWidget *widget,
+                                        gpointer user_data)
+{
+  dt_conf_set_bool("themes/rounded-header",
+                   gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(widget)));
+
+  reload_ui_last_theme();
+}
+
+static void use_condensed_control_callback(GtkWidget *widget,
+                                           gpointer user_data)
+{
+  dt_conf_set_bool("themes/condensed",
+                   gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(widget)));
+
+  reload_ui_last_theme();
+}
+
+static void use_accent_color_callback(GtkWidget *widget,
+                                        gpointer user_data)
+{
+  const int selected = dt_bauhaus_combobox_get(widget);
+
+  dt_conf_set_int("themes/accent-color", selected);
+  reload_ui_last_theme();
+}
+
+static void use_focused_module_border_callback(GtkWidget *widget,
+                                               gpointer user_data)
+{
+  const int selected = dt_bauhaus_combobox_get(widget);
+
+  dt_conf_set_int("themes/focused-module-border", selected);
+  reload_ui_last_theme();
+}
+
+static void use_expanded_module_border_callback(GtkWidget *widget,
+                                                gpointer user_data)
+{
+  const int selected = dt_bauhaus_combobox_get(widget);
+
+  dt_conf_set_int("themes/expanded-module-border", selected);
+  reload_ui_last_theme();
+}
+
 static void save_usercss(GtkTextBuffer *buffer)
 {
   // get file locations
@@ -281,16 +330,16 @@ static void language_callback(GtkWidget *widget,
   restart_required = TRUE;
 }
 
-static gboolean reset_language_widget(GtkWidget *label,
-                                      GdkEventButton *event,
+static void reset_language_widget_cb(GtkGestureSingle *gesture,
+                                      gint n_press,
+                                      gdouble x,
+                                      gdouble y,
                                       GtkWidget *widget)
 {
-  if(dt_gdk_event_get_type(event) == GDK_2BUTTON_PRESS)
+  if(n_press == 2)
   {
     dt_bauhaus_combobox_set(widget, darktable.l10n->sys_default);
-    return TRUE;
   }
-  return FALSE;
 }
 
 static gboolean _remove_panel_config(gpointer key,
@@ -318,15 +367,16 @@ static void _reset_panels_clicked(GtkButton *button, gpointer user_data)
     return;
 
   g_hash_table_foreach_remove(darktable.conf->table, _remove_panel_config, NULL);
-  dt_view_manager_switch_by_view(darktable.view_manager,
-                                 dt_view_manager_get_current_view(darktable.view_manager));
+  dt_ctl_reload_view(dt_view_manager_get_current_view(darktable.view_manager));
 }
 
 // forward declaration for use in init_tab_general
-static gboolean
-_gui_preferences_bool_click(GtkWidget *label,
-                            GdkEventButton *event,
-                            GtkWidget *widget);
+static void
+gui_preferences_bool_click_cb(GtkGestureSingle *gesture,
+                              gint n_press,
+                              gdouble x,
+                              gdouble y,
+                              GtkWidget *widget);
 
 static void init_tab_general(GtkWidget *dialog,
                              GtkWidget *stack,
@@ -374,8 +424,7 @@ static void init_tab_general(GtkWidget *dialog,
                                 "(restart required)"));
   gtk_grid_attach(GTK_GRID(grid), labelev, 0, line++, 1, 1);
   gtk_grid_attach_next_to(GTK_GRID(grid), widget, labelev, GTK_POS_RIGHT, 1, 1);
-  g_signal_connect(G_OBJECT(labelev), "button-press-event",
-                   G_CALLBACK(reset_language_widget), (gpointer)widget);
+  dt_gui_connect_click(labelev, reset_language_widget_cb, NULL, widget);
 
   // theme
 
@@ -414,6 +463,115 @@ static void init_tab_general(GtkWidget *dialog,
                    G_CALLBACK(theme_callback), 0);
   gtk_widget_set_tooltip_text(widget, _("set the theme for the user interface"));
 
+  // theme variants
+
+  // condensed controls
+  GtkWidget *t_condensed = gtk_check_button_new();
+  label = gtk_label_new(_("condensed module controls"));
+  gtk_widget_set_name(label, "theme-variant");
+  gtk_widget_set_halign(label, GTK_ALIGN_START);
+  labelev = gtk_event_box_new();
+  gtk_widget_add_events(labelev, GDK_BUTTON_PRESS_MASK);
+  gtk_container_add(GTK_CONTAINER(labelev), label);
+  gtk_grid_attach(GTK_GRID(grid), labelev, 0, line++, 1, 1);
+  gtk_grid_attach_next_to(GTK_GRID(grid), t_condensed, labelev, GTK_POS_RIGHT, 1, 1);
+  gtk_widget_set_tooltip_text(t_condensed, _("use condensed module controls"));
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(t_condensed),
+                               dt_conf_get_bool("themes/condensed"));
+  g_signal_connect(G_OBJECT(t_condensed), "toggled",
+                   G_CALLBACK(use_condensed_control_callback),
+                  (gpointer)t_condensed);
+
+  // rounded header
+  GtkWidget *t_rounded = gtk_check_button_new();
+  label = gtk_label_new(_("rounded module headers"));
+  gtk_widget_set_name(label, "theme-variant");
+  gtk_widget_set_halign(label, GTK_ALIGN_START);
+  labelev = gtk_event_box_new();
+  gtk_widget_add_events(labelev, GDK_BUTTON_PRESS_MASK);
+  gtk_container_add(GTK_CONTAINER(labelev), label);
+  gtk_grid_attach(GTK_GRID(grid), labelev, 0, line++, 1, 1);
+  gtk_grid_attach_next_to(GTK_GRID(grid), t_rounded, labelev, GTK_POS_RIGHT, 1, 1);
+  gtk_widget_set_tooltip_text(t_rounded, _("use rounded module headers variant"));
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(t_rounded),
+                               dt_conf_get_bool("themes/rounded-header"));
+  g_signal_connect(G_OBJECT(t_rounded), "toggled",
+                   G_CALLBACK(use_rounded_header_callback), (gpointer)t_rounded);
+
+  // focused module border
+  label = gtk_label_new(_("focused module border"));
+  gtk_widget_set_name(label, "theme-variant");
+  gtk_widget_set_halign(label, GTK_ALIGN_START);
+  widget = dt_bauhaus_combobox_new(NULL);
+  dt_bauhaus_combobox_set_selected_text_align(widget, DT_BAUHAUS_COMBOBOX_ALIGN_LEFT);
+
+  labelev = gtk_event_box_new();
+  gtk_widget_add_events(labelev, GDK_BUTTON_PRESS_MASK);
+  gtk_container_add(GTK_CONTAINER(labelev), label);
+  gtk_grid_attach(GTK_GRID(grid), labelev, 0, line++, 1, 1);
+  gtk_grid_attach_next_to(GTK_GRID(grid), widget, labelev, GTK_POS_RIGHT, 1, 1);
+  dt_bauhaus_combobox_add_aligned(widget, _("none"), DT_BAUHAUS_COMBOBOX_ALIGN_LEFT);
+  dt_bauhaus_combobox_add_aligned(widget, _("light"), DT_BAUHAUS_COMBOBOX_ALIGN_LEFT);
+  dt_bauhaus_combobox_add_aligned(widget, _("dark"), DT_BAUHAUS_COMBOBOX_ALIGN_LEFT);
+  dt_bauhaus_combobox_add_aligned(widget, _("green"), DT_BAUHAUS_COMBOBOX_ALIGN_LEFT);
+  dt_bauhaus_combobox_add_aligned(widget, _("blue"), DT_BAUHAUS_COMBOBOX_ALIGN_LEFT);
+  dt_bauhaus_combobox_add_aligned(widget, _("yellow"), DT_BAUHAUS_COMBOBOX_ALIGN_LEFT);
+  dt_bauhaus_combobox_add_aligned(widget, _("orange"), DT_BAUHAUS_COMBOBOX_ALIGN_LEFT);
+  dt_bauhaus_combobox_set(widget, dt_conf_get_int("themes/focused-module-border"));
+  g_signal_connect(G_OBJECT(widget), "value-changed",
+                   G_CALLBACK(use_focused_module_border_callback), 0);
+  gtk_widget_set_tooltip_text(widget,
+                              _("set the focused module border color"));
+
+  // expanded module border
+  label = gtk_label_new(_("expanded module border"));
+  gtk_widget_set_name(label, "theme-variant");
+  gtk_widget_set_halign(label, GTK_ALIGN_START);
+  widget = dt_bauhaus_combobox_new(NULL);
+  dt_bauhaus_combobox_set_selected_text_align(widget, DT_BAUHAUS_COMBOBOX_ALIGN_LEFT);
+
+  labelev = gtk_event_box_new();
+  gtk_widget_add_events(labelev, GDK_BUTTON_PRESS_MASK);
+  gtk_container_add(GTK_CONTAINER(labelev), label);
+  gtk_grid_attach(GTK_GRID(grid), labelev, 0, line++, 1, 1);
+  gtk_grid_attach_next_to(GTK_GRID(grid), widget, labelev, GTK_POS_RIGHT, 1, 1);
+  dt_bauhaus_combobox_add_aligned(widget, _("none"), DT_BAUHAUS_COMBOBOX_ALIGN_LEFT);
+  dt_bauhaus_combobox_add_aligned(widget, _("light"), DT_BAUHAUS_COMBOBOX_ALIGN_LEFT);
+  dt_bauhaus_combobox_add_aligned(widget, _("dark"), DT_BAUHAUS_COMBOBOX_ALIGN_LEFT);
+  dt_bauhaus_combobox_add_aligned(widget, _("green"), DT_BAUHAUS_COMBOBOX_ALIGN_LEFT);
+  dt_bauhaus_combobox_add_aligned(widget, _("blue"), DT_BAUHAUS_COMBOBOX_ALIGN_LEFT);
+  dt_bauhaus_combobox_add_aligned(widget, _("yellow"), DT_BAUHAUS_COMBOBOX_ALIGN_LEFT);
+  dt_bauhaus_combobox_add_aligned(widget, _("orange"), DT_BAUHAUS_COMBOBOX_ALIGN_LEFT);
+  dt_bauhaus_combobox_set(widget, dt_conf_get_int("themes/expanded-module-border"));
+  g_signal_connect(G_OBJECT(widget), "value-changed",
+                   G_CALLBACK(use_expanded_module_border_callback), 0);
+  gtk_widget_set_tooltip_text(widget,
+                              _("set the expanded module border color"));
+
+  // accent color
+  label = gtk_label_new(_("accent color"));
+  gtk_widget_set_name(label, "theme-variant");
+  gtk_widget_set_halign(label, GTK_ALIGN_START);
+  widget = dt_bauhaus_combobox_new(NULL);
+  dt_bauhaus_combobox_set_selected_text_align(widget, DT_BAUHAUS_COMBOBOX_ALIGN_LEFT);
+
+  labelev = gtk_event_box_new();
+  gtk_widget_add_events(labelev, GDK_BUTTON_PRESS_MASK);
+  gtk_container_add(GTK_CONTAINER(labelev), label);
+  gtk_grid_attach(GTK_GRID(grid), labelev, 0, line++, 1, 1);
+  gtk_grid_attach_next_to(GTK_GRID(grid), widget, labelev, GTK_POS_RIGHT, 1, 1);
+  dt_bauhaus_combobox_add_aligned(widget, _("none"), DT_BAUHAUS_COMBOBOX_ALIGN_LEFT);
+  dt_bauhaus_combobox_add_aligned(widget, _("green"), DT_BAUHAUS_COMBOBOX_ALIGN_LEFT);
+  dt_bauhaus_combobox_add_aligned(widget, _("blue"), DT_BAUHAUS_COMBOBOX_ALIGN_LEFT);
+  dt_bauhaus_combobox_add_aligned(widget, _("yellow"), DT_BAUHAUS_COMBOBOX_ALIGN_LEFT);
+  dt_bauhaus_combobox_add_aligned(widget, _("orange"), DT_BAUHAUS_COMBOBOX_ALIGN_LEFT);
+  dt_bauhaus_combobox_set
+    (widget, dt_conf_get_int("themes/accent-color"));
+  g_signal_connect(G_OBJECT(widget), "value-changed",
+                   G_CALLBACK(use_accent_color_callback), 0);
+  gtk_widget_set_tooltip_text(widget,
+                              _("set the theme accent color for the interface"));
+
   //Font size check and spin buttons
   GtkWidget *usesysfont = gtk_check_button_new();
   GtkWidget *fontsize = gtk_spin_button_new_with_range(5.0f, 30.0f, 0.2f);
@@ -439,8 +597,7 @@ static void init_tab_general(GtkWidget *dialog,
                                dt_conf_get_bool("use_system_font"));
   g_signal_connect(G_OBJECT(usesysfont), "toggled",
                    G_CALLBACK(use_sys_font_callback), (gpointer)fontsize);
-  g_signal_connect(G_OBJECT(labelev), "button-press-event",
-                   G_CALLBACK(_gui_preferences_bool_click), (gpointer)usesysfont);
+  dt_gui_connect_click(labelev, gui_preferences_bool_click_cb, NULL, usesysfont);
 
 
   //font size selector
@@ -507,8 +664,7 @@ static void init_tab_general(GtkWidget *dialog,
                                dt_conf_get_bool("themes/usercss"));
   g_signal_connect(G_OBJECT(tw->apply_toggle), "toggled",
                    G_CALLBACK(usercss_callback), 0);
-  g_signal_connect(G_OBJECT(labelev), "button-press-event",
-                   G_CALLBACK(_gui_preferences_bool_click), (gpointer)tw->apply_toggle);
+  dt_gui_connect_click(labelev, gui_preferences_bool_click_cb, NULL, tw->apply_toggle);
 
   //scrollable textarea with save button to allow user to directly modify user.css file
   GtkWidget *usercssbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
@@ -705,26 +861,26 @@ static void _create_lock_check_pixbuf(GdkPixbuf **lock_pixbuf,
 
 static void _update_preset_line(GtkTreeStore *tree_store,
                                 GtkTreeIter *iter,
-                                sqlite3_stmt *stmt,
+                                const dt_presets_line_t *line,
                                 GdkPixbuf *lock_pixbuf,
                                 GdkPixbuf *check_pixbuf)
 {
-  const gint rowid = sqlite3_column_int(stmt, 0);
-  const gchar *name = (gchar *)sqlite3_column_text(stmt, 1);
-  const gchar *operation = (gchar *)sqlite3_column_text(stmt, 2);
-  const gboolean autoapply = (sqlite3_column_int(stmt, 3) == 0 ? FALSE : TRUE);
-  const gchar *model = (gchar *)sqlite3_column_text(stmt, 4);
-  const gchar *maker = (gchar *)sqlite3_column_text(stmt, 5);
-  const gchar *lens = (gchar *)sqlite3_column_text(stmt, 6);
-  const float iso_min = sqlite3_column_double(stmt, 7);
-  const float iso_max = sqlite3_column_double(stmt, 8);
-  const float exposure_min = sqlite3_column_double(stmt, 9);
-  const float exposure_max = sqlite3_column_double(stmt, 10);
-  const float aperture_min = sqlite3_column_double(stmt, 11);
-  const float aperture_max = sqlite3_column_double(stmt, 12);
-  const int focal_length_min = sqlite3_column_double(stmt, 13);
-  const int focal_length_max = sqlite3_column_double(stmt, 14);
-  const gboolean writeprotect = (sqlite3_column_int(stmt, 15) == 0 ? FALSE : TRUE);
+  const gint rowid = line->rowid;
+  const gchar *name = line->name;
+  const gchar *operation = line->operation;
+  const gboolean autoapply = (line->autoapply == 0 ? FALSE : TRUE);
+  const gchar *model = line->model;
+  const gchar *maker = line->maker;
+  const gchar *lens = line->lens;
+  const float iso_min = line->iso_min;
+  const float iso_max = line->iso_max;
+  const float exposure_min = line->exposure_min;
+  const float exposure_max = line->exposure_max;
+  const float aperture_min = line->aperture_min;
+  const float aperture_max = line->aperture_max;
+  const int focal_length_min = line->focal_length_min;
+  const int focal_length_max = line->focal_length_max;
+  const gboolean writeprotect = (line->writeprotect == 0 ? FALSE : TRUE);
 
   gchar *iso = NULL, *exposure = NULL, *aperture = NULL,
     *focal_length = NULL, *smaker = NULL, *smodel = NULL, *slens = NULL;
@@ -817,25 +973,16 @@ static void _update_preset_line(GtkTreeStore *tree_store,
 static void tree_insert_presets(GtkTreeStore *tree_store)
 {
   GtkTreeIter iter, parent;
-  sqlite3_stmt *stmt;
   gchar *last_module = NULL;
 
   GdkPixbuf *lock_pixbuf, *check_pixbuf;
   _create_lock_check_pixbuf(&lock_pixbuf, &check_pixbuf);
 
-  // clang-format off
-  DT_DEBUG_SQLITE3_PREPARE_V2
-    (dt_database_get(darktable.db),
-     "SELECT rowid, name, operation, autoapply, model, maker, lens, iso_min, "
-     "iso_max, exposure_min, exposure_max, aperture_min, aperture_max, "
-     "focal_length_min, focal_length_max, writeprotect "
-     "FROM data.presets "
-     "ORDER BY operation, name",
-     -1, &stmt, NULL);
-  // clang-format on
-  while(sqlite3_step(stmt) == SQLITE_ROW)
+  GList *lines = dt_presets_list_lines();
+  for(const GList *l = lines; l; l = g_list_next(l))
   {
-    const gchar *operation = (gchar *)sqlite3_column_text(stmt, 2);
+    const dt_presets_line_t *line = l->data;
+    const gchar *operation = line->operation;
     if(g_strcmp0(operation, last_module))
     {
       gchar *module = g_strdup(dt_iop_get_localized_name(operation));
@@ -852,10 +999,10 @@ static void tree_insert_presets(GtkTreeStore *tree_store)
 
     gtk_tree_store_insert(tree_store, &iter, &parent, -1);
 
-    _update_preset_line(tree_store, &iter, stmt, lock_pixbuf, check_pixbuf);
+    _update_preset_line(tree_store, &iter, line, lock_pixbuf, check_pixbuf);
   }
   g_free(last_module);
-  sqlite3_finalize(stmt);
+  g_list_free_full(lines, dt_presets_line_free);
 
   g_object_unref(lock_pixbuf);
   g_object_unref(check_pixbuf);
@@ -903,6 +1050,24 @@ static gboolean _search_func(GtkTreeModel *model,
   }
 
   return TRUE;
+}
+
+static gboolean _search_key_pressed(GtkEventControllerKey *controller,
+                                    guint keyval,
+                                    guint keycode,
+                                    GdkModifierType state,
+                                    GtkWidget *search_entry)
+{
+  GtkWidget *widget = dt_gui_get_widget(controller);
+  GtkSearchEntry *entry = GTK_SEARCH_ENTRY(search_entry);
+  // we build a temporary GdkEventKey to reuse dt_gui_search_start
+  GdkEventKey event;
+  memset(&event, 0, sizeof(event));
+  event.type = GDK_KEY_PRESS;
+  event.keyval = keyval;
+  event.state = state;
+  event.is_modifier = (keyval >= GDK_KEY_Shift_L && keyval <= GDK_KEY_Hyper_R);
+  return dt_gui_search_start(widget, &event, entry);
 }
 
 static void init_tab_presets(GtkWidget *stack)
@@ -1014,8 +1179,7 @@ static void init_tab_presets(GtkWidget *stack)
                    G_CALLBACK(dt_gui_search_stop), tree);
   g_signal_connect(G_OBJECT(search_presets), "stop-search",
                    G_CALLBACK(dt_gui_search_stop), tree);
-  g_signal_connect(G_OBJECT(tree), "key-press-event",
-                   G_CALLBACK(dt_gui_search_start), search_presets);
+  dt_gui_connect_key(tree, _search_key_pressed, search_presets);
   gtk_tree_view_set_search_entry(tree, GTK_ENTRY(search_presets));
 
   GtkWidget *button = gtk_button_new_with_label(C_("preferences", "import..."));
@@ -1040,8 +1204,7 @@ static void init_tab_presets(GtkWidget *stack)
                    G_CALLBACK(tree_row_activated_presets), NULL);
 
   // A keypress may delete preset
-  g_signal_connect(G_OBJECT(tree), "key-press-event",
-                   G_CALLBACK(tree_key_press_presets), (gpointer)model);
+  dt_gui_connect_key(tree, _delete_preset_key_pressed, model);
 
   // Setting up the search functionality
   gtk_tree_view_set_search_equal_func(tree, _search_func, tree, NULL);
@@ -1088,24 +1251,10 @@ static void edit_preset_response(dt_gui_presets_edit_dialog_t *g)
     GdkPixbuf *lock_pixbuf, *check_pixbuf;
     _create_lock_check_pixbuf(&lock_pixbuf, &check_pixbuf);
 
-    sqlite3_stmt *stmt;
-
-    // clang-format off
-    DT_DEBUG_SQLITE3_PREPARE_V2
-      (dt_database_get(darktable.db),
-       "SELECT rowid, name, operation, autoapply, model, maker, lens, iso_min, "
-       "iso_max, exposure_min, exposure_max, aperture_min, aperture_max, "
-       "focal_length_min, focal_length_max, writeprotect "
-       "FROM data.presets "
-       "WHERE rowid = ?1",
-       -1, &stmt, NULL);
-    // clang-format on
-    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, g->old_id);
-
-    if(sqlite3_step(stmt) == SQLITE_ROW)
-      _update_preset_line(g->data, &edited_iter, stmt, lock_pixbuf, check_pixbuf);
-
-    sqlite3_finalize(stmt);
+    dt_presets_line_t line = { 0 };
+    if(dt_presets_get_line_at_rowid(g->old_id, &line))
+      _update_preset_line(g->data, &edited_iter, &line, lock_pixbuf, check_pixbuf);
+    dt_presets_line_clear(&line);
   }
 }
 
@@ -1153,18 +1302,22 @@ static void tree_row_activated_presets(GtkTreeView *tree,
   }
 }
 
-static gboolean tree_key_press_presets(GtkWidget *widget,
-                                       GdkEventKey *event,
-                                       gpointer data)
+static gboolean _delete_preset_key_pressed(GtkEventControllerKey *controller,
+                                             guint keyval,
+                                             guint keycode,
+                                             GdkModifierType state,
+                                             GtkTreeStore *model_store)
 {
-  GtkTreeModel *model = (GtkTreeModel *)data;
+  GtkWidget *widget = dt_gui_get_widget(controller);
+  GtkTreeModel *model = GTK_TREE_MODEL(model_store);
   GtkTreeIter iter;
   GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(widget));
 
-  // We can just ignore mod key presses outright
-  if(event->is_modifier) return FALSE;
+  // We can just ignore modifier keys outright
+  if((keyval >= GDK_KEY_Shift_L && keyval <= GDK_KEY_Hyper_R))
+    return FALSE;
 
-  if(dt_gdk_event_get_keyval(event) == GDK_KEY_Delete || dt_gdk_event_get_keyval(event) == GDK_KEY_BackSpace)
+  if(keyval == GDK_KEY_Delete || keyval == GDK_KEY_BackSpace)
   {
     // If a leaf node is selected, delete that preset
 
@@ -1266,30 +1419,24 @@ static void export_preset(GtkButton *button,
   if(gtk_native_dialog_run(GTK_NATIVE_DIALOG(filechooser)) == GTK_RESPONSE_ACCEPT)
   {
     gchar *filedir = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(filechooser));
-    sqlite3_stmt *stmt;
 
     // we have n+1 selects for saving presets, using single
     // transaction for whole process saves us microlocks
     dt_database_start_transaction(darktable.db);
 
-    DT_DEBUG_SQLITE3_PREPARE_V2
-      (dt_database_get(darktable.db),
-       "SELECT rowid, name, operation FROM data.presets WHERE writeprotect = 0",
-       -1, &stmt, NULL);
-
-    while(sqlite3_step(stmt) == SQLITE_ROW)
+    // the user's presets: one file each
+    GList *lines = dt_presets_list_lines();
+    for(const GList *l = lines; l; l = g_list_next(l))
     {
-      const gint rowid = sqlite3_column_int(stmt, 0);
-      const gchar *name = (gchar *)sqlite3_column_text(stmt, 1);
-      const gchar *operation = (gchar *)sqlite3_column_text(stmt, 2);
-      gchar* preset_name = g_strdup_printf("%s_%s", operation, name);
+      const dt_presets_line_t *line = l->data;
+      if(line->writeprotect) continue;
+      gchar* preset_name = g_strdup_printf("%s_%s", line->operation, line->name);
 
-      dt_presets_save_to_file(rowid, preset_name, filedir);
+      dt_presets_save_to_file(line->rowid, preset_name, filedir);
 
       g_free(preset_name);
     }
-
-    sqlite3_finalize(stmt);
+    g_list_free_full(lines, dt_presets_line_free);
 
     dt_database_release_transaction(darktable.db);
 
@@ -1345,23 +1492,22 @@ void dt_gui_preferences_bool_reset(GtkWidget *widget)
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(widget), def);
 }
 
-static gboolean
-_gui_preferences_bool_click(GtkWidget *label,
-                            GdkEventButton *event,
-                            GtkWidget *widget)
+static void
+gui_preferences_bool_click_cb(GtkGestureSingle *gesture,
+                              gint n_press,
+                              gdouble x,
+                              gdouble y,
+                              GtkWidget *widget)
 {
-  if(dt_gdk_event_get_type(event) == GDK_BUTTON_PRESS)
+  if(n_press == 1)
   {
     const gboolean cur = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(widget));
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(widget), !cur);
-    return TRUE;
   }
-  if(dt_gdk_event_get_type(event) == GDK_2BUTTON_PRESS)
+  else if(n_press == 2)
   {
     dt_gui_preferences_bool_reset(widget);
-    return TRUE;
   }
-  return FALSE;
 }
 
 void dt_gui_preferences_bool_update(GtkWidget *widget)
@@ -1390,8 +1536,7 @@ GtkWidget *dt_gui_preferences_bool(GtkGrid *grid,
   gtk_grid_attach(GTK_GRID(grid), w, swap ? col : (col + 1), line, 1, 1);
   g_signal_connect(G_OBJECT(w), "toggled",
                    G_CALLBACK(_gui_preferences_bool_callback), (gpointer)key);
-  g_signal_connect(G_OBJECT(labelev), "button-press-event",
-                   G_CALLBACK(_gui_preferences_bool_click), (gpointer)w);
+  dt_gui_connect_click(labelev, gui_preferences_bool_click_cb, NULL, w);
   return w;
 }
 
@@ -1410,17 +1555,17 @@ void dt_gui_preferences_int_reset(GtkWidget *widget)
   gtk_spin_button_set_value(GTK_SPIN_BUTTON(widget), def);
 }
 
-static gboolean
-_gui_preferences_int_reset(GtkWidget *label,
-                           GdkEventButton *event,
-                           GtkWidget *widget)
+static void
+gui_preferences_int_reset_cb(GtkGestureSingle *gesture,
+                             gint n_press,
+                             gdouble x,
+                             gdouble y,
+                             GtkWidget *widget)
 {
-  if(dt_gdk_event_get_type(event) == GDK_2BUTTON_PRESS)
+  if(n_press == 2)
   {
     dt_gui_preferences_int_reset(widget);
-    return TRUE;
   }
-  return FALSE;
 }
 
 void dt_gui_preferences_int_update(GtkWidget *widget)
@@ -1451,8 +1596,7 @@ GtkWidget *dt_gui_preferences_int(GtkGrid *grid,
   gtk_grid_attach(GTK_GRID(grid), w, col + 1, line, 1, 1);
   g_signal_connect(G_OBJECT(w), "value-changed",
                    G_CALLBACK(_gui_preferences_int_callback), (gpointer)key);
-  g_signal_connect(G_OBJECT(labelev), "button-press-event",
-                   G_CALLBACK(_gui_preferences_int_reset), (gpointer)w);
+  dt_gui_connect_click(labelev, gui_preferences_int_reset_cb, NULL, w);
   return w;
 }
 
@@ -1521,17 +1665,17 @@ void dt_gui_preferences_string_reset(GtkWidget *widget)
   gtk_entry_set_text(GTK_ENTRY(widget), str);
 }
 
-static gboolean
-_gui_preferences_string_reset(GtkWidget *label,
-                              GdkEventButton *event,
-                              GtkWidget *widget)
+static void
+gui_preferences_string_reset_cb(GtkGestureSingle *gesture,
+                                gint n_press,
+                                gdouble x,
+                                gdouble y,
+                                GtkWidget *widget)
 {
-  if(dt_gdk_event_get_type(event) == GDK_2BUTTON_PRESS)
+  if(n_press == 2)
   {
     dt_gui_preferences_string_reset(widget);
-    return TRUE;
   }
-  return FALSE;
 }
 
 void dt_gui_preferences_string_update(GtkWidget *widget)
@@ -1562,8 +1706,7 @@ GtkWidget *dt_gui_preferences_string(GtkGrid *grid,
   gtk_grid_attach(GTK_GRID(grid), w, col + 1, line, 1, 1);
   g_signal_connect(G_OBJECT(w), "changed",
                    G_CALLBACK(_gui_preferences_string_callback), (gpointer)key);
-  g_signal_connect(G_OBJECT(labelev), "button-press-event",
-                   G_CALLBACK(_gui_preferences_string_reset), (gpointer)w);
+  dt_gui_connect_click(labelev, gui_preferences_string_reset_cb, NULL, w);
   return w;
 }
 

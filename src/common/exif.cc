@@ -37,6 +37,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <vector>
 
 // avoid error reported when including exiv2.hpp on macOS (XCode 15.2)
 #pragma GCC diagnostic push
@@ -63,6 +64,7 @@ using namespace std;
 #include "common/dng_opcode.h"
 #include "common/image_cache.h"
 #include "common/exif.h"
+#include "common/matrices.h"
 #include "common/metadata.h"
 #include "common/ratings.h"
 #include "common/tags.h"
@@ -194,6 +196,33 @@ static void _get_xmp_tags(const char *prefix,
   }
 }
 
+static void _add_xmp_struct_fields(GList **taglist,
+                                   const char **fields,
+                                   size_t num_fields,
+                                   const char *format_str)
+{
+  for (size_t i = 0; i < num_fields; i++)
+  {
+    char *tag = g_strdup_printf(format_str, fields[i]);
+    *taglist = g_list_prepend(*taglist, tag);
+  }
+}
+
+static void _get_xmp_structs(GList **taglist)
+{
+  // CreatorContactInfo struct
+  const char *creator_contact_info_fields[] =
+    {
+      "AdrExtadr", "AdrCity", "AdrCtry", "EmailWork",
+      "TelWork", "AdrPcode", "AdrRegion", "UrlWork"
+    };
+
+  _add_xmp_struct_fields(taglist,
+                         creator_contact_info_fields,
+                         sizeof(creator_contact_info_fields) / sizeof(creator_contact_info_fields[0]),
+                         "Xmp.iptc.CreatorContactInfo/Iptc4xmpCore:Ci%s,XmpText");
+}
+
 /*
   The correction matrices are taken from http://www.brucelindbloom.com - chromatic Adaption.
   using Bradford method: found Illuminant -> D65
@@ -245,14 +274,13 @@ static inline int _illu_to_temp(const dt_dng_illuminant_t illu)
   return illuminant_data[illu].temp;
 }
 
-// we append i immediately after the title only if it's in the range 1-3
 static inline void _print_matrix_data(const char *title, const int i, float *M)
 {
-  dt_print(DT_DEBUG_IMAGEIO, "%s%s%s%s = %.4f %.4f %.4f | %.4f %.4f %.4f | %.4f %.4f %.4f",
+  dt_print(DT_DEBUG_IMAGEIO, "%25s%s%s%s = %7.4f %7.4f %7.4f | %7.4f %7.4f %7.4f | %7.4f %7.4f %7.4f",
     title,
-    i == 1 ? "1" : "",
-    i == 2 ? "2" : "",
-    i == 3 ? "3" : "",
+    i == 1 ? "1" : " ",
+    i == 2 ? "2" : " ",
+    i == 3 ? "3" : " ",
     M[0], M[1], M[2], M[3], M[4], M[5], M[6], M[7], M[8]);
 }
 
@@ -345,6 +373,8 @@ void dt_exif_set_exiv2_taglist()
     _get_xmp_tags("mediapro", &exiv2_taglist);
     _get_xmp_tags("expressionmedia", &exiv2_taglist);
     _get_xmp_tags("MicrosoftPhoto", &exiv2_taglist);
+
+    _get_xmp_structs(&exiv2_taglist);
   }
   catch(const Exiv2::AnyError& e)
   {
@@ -477,53 +507,60 @@ static void _exif_value_str(const int value,
   g_free(str_value);
 }
 
-static void _deleteXmpTag(Exiv2::XmpData &xmp, const char *tag)
+// Returns true if `key` is exactly `tag`, or an array element of it
+// (`tag[n]`).
+static bool _xmp_key_matches_tag(const std::string &key,
+                                  const char *tag,
+                                  const size_t tag_len)
 {
-  try {
-    Exiv2::XmpData::iterator pos = xmp.findKey(Exiv2::XmpKey(tag));
-
-    while(pos != xmp.end())
-    {
-      std::string key = pos->key();
-      const char *ckey = key.c_str();
-      size_t len = key.size();
-
-      // Stop iterating once the key no longer matches what we are
-      // trying to delete. This assumes sorted input.
-      if(!(g_str_has_prefix(ckey, tag)
-        && (ckey[len] == '[' || ckey[len] == '\0')))
-        break;
-      pos = xmp.erase(pos);
-    }
-  }
-  catch(const Exiv2::AnyError &e)
-  {
-    // The only exception we may get is "invalid" tag, which is not
-    // important enough to either stop the function, or even display
-    // a message (it's probably the tag that is not implemented in
-    // the Exiv2 version used).
-  }
+  return key.compare(0, tag_len, tag) == 0
+    && (key.size() == tag_len || key[tag_len] == '[');
 }
 
 // Function to remove known dt keys and subtrees from xmpdata, so not
 // to append them twice. This should work because dt first reads all
 // known keys.
+//
+// Exiv2::XmpData is vector-backed, so erasing one element at a time
+// (the previous implementation) is O(n) per erase due to the shift of
+// all following elements -- for a history stack with many entries (and
+// therefore many array elements per key, e.g. history_params[1..N])
+// that makes this function O(n^2). Instead, do a single pass and copy
+// over only the entries we want to keep.
 static void _remove_known_keys(Exiv2::XmpData &xmp)
 {
-  xmp.sortByKey();
-
-  // dt internal tags
-  for(unsigned int i = 0; i < dt_xmp_keys_n; i++)
-    _deleteXmpTag(xmp, dt_xmp_keys[i]);
-
-  // now the tags from the metadata editor
+  std::vector<std::string> metadata_tags;
   dt_pthread_mutex_lock(&darktable.metadata_threadsafe);
   for(GList *iter = dt_metadata_get_list(); iter; iter = iter->next)
   {
     const dt_metadata_t *metadata = (dt_metadata_t *)iter->data;
-    _deleteXmpTag(xmp, metadata->tagname);
+    metadata_tags.emplace_back(metadata->tagname);
   }
   dt_pthread_mutex_unlock(&darktable.metadata_threadsafe);
+
+  const bool use_packet = xmp.usePacket();
+  const std::string packet = xmp.xmpPacket();
+
+  Exiv2::XmpData filtered;
+  for(Exiv2::XmpData::const_iterator pos = xmp.begin(); pos != xmp.end(); ++pos)
+  {
+    const std::string key = pos->key();
+
+    bool known = false;
+    for(unsigned int i = 0; !known && i < dt_xmp_keys_n; i++)
+      known = _xmp_key_matches_tag(key, dt_xmp_keys[i], strlen(dt_xmp_keys[i]));
+    for(const std::string &tag : metadata_tags)
+    {
+      if(known) break;
+      known = _xmp_key_matches_tag(key, tag.c_str(), tag.size());
+    }
+
+    if(!known) filtered.add(*pos);
+  }
+
+  xmp = filtered;
+  xmp.setPacket(packet);
+  xmp.usePacket(use_packet);
 }
 
 static void _remove_exif_keys(Exiv2::ExifData &exif,
@@ -634,6 +671,14 @@ static bool _exif_decode_xmp_data(dt_image_t *img,
         }
       }
       dt_pthread_mutex_unlock(&darktable.metadata_threadsafe);
+    }
+
+    // neural restore stamps its output; this is the only durable record
+    // that the file has already been denoised (issue #21391)
+    if(FIND_XMP_TAG("Xmp.darktable.neural_restore"))
+    {
+      if(pos->toString() == "raw-denoise")
+        img->flags |= DT_IMAGE_AI_DENOISED;
     }
 
     // If XMP file(s) are found, read the rating from here.
@@ -911,6 +956,99 @@ static bool _check_usercrop(Exiv2::ExifData &exifData,
   return FALSE;
 }
 
+// Support the aspect ratio dialed in on the camera while shooting. Every
+// vendor keeps it somewhere else in its own makernote, but what we need out
+// of it is the same everywhere: the ratio, and whether it differs from the
+// native one at all.
+//
+// The box a camera reports is always centered on the output area of that
+// camera, which is a little smaller than the sensor area we process. We
+// therefore keep the ratio alone and leave the centering to the crop module,
+// so we never have to match the vendor's idea of the full frame.
+//
+// To support another vendor, write a reader filling d:n and add it below.
+
+// Canon keeps it in AspectInfo as (ratio, width, height, left, top).
+// Magic-nr taken from the makernote spec, Exiv2 knows the tag by name
+// only from 0.27.4 on.
+static bool _camera_aspect_canon(Exiv2::ExifData &exifData,
+                                 int *d,
+                                 int *n)
+{
+  Exiv2::ExifData::const_iterator pos =
+    exifData.findKey(Exiv2::ExifKey("Exif.Canon.0x009a"));
+
+  if(pos == exifData.end() || pos->count() != 5 || !pos->size())
+    return FALSE;
+
+  // a box sitting at the origin covers the full frame, nothing was cropped
+  if(pos->toFloat(3) <= 0.0f && pos->toFloat(4) <= 0.0f)
+    return FALSE;
+
+  switch((int)pos->toFloat(0))
+  {
+    case 1:  *d = 1;   *n = 1;   break; // 1:1
+    case 2:  *d = 4;   *n = 3;   break; // 4:3
+    case 7:  *d = 16;  *n = 9;   break; // 16:9
+    case 12: *d = 185; *n = 100; break; // 1.85:1
+    default: return FALSE;              // 0 is native, the rest is unknown
+  }
+
+  return TRUE;
+}
+
+// Olympus keeps it in the image processing block as two bytes: the ratio,
+// and whether the raw data was cropped along with it. Only the second form
+// concerns us, the other one has nothing left to reproduce.
+static bool _camera_aspect_olympus(Exiv2::ExifData &exifData,
+                                   int *d,
+                                   int *n)
+{
+  Exiv2::ExifData::const_iterator pos =
+    exifData.findKey(Exiv2::ExifKey("Exif.OlympusIp.0x1112"));
+
+  if(pos == exifData.end() || pos->count() != 2 || !pos->size())
+    return FALSE;
+
+  // the second byte tells the raw data was left uncropped
+  if((int)pos->toFloat(1) != 1)
+    return FALSE;
+
+  switch((int)pos->toFloat(0))
+  {
+    case 2: *d = 3;  *n = 2; break; // 3:2
+    case 3: *d = 16; *n = 9; break; // 16:9
+    case 4: *d = 1;  *n = 1; break; // 1:1
+    default: return FALSE;          // 1 is the native 4:3, the rest is unknown
+  }
+
+  return TRUE;
+}
+
+static bool _check_camera_aspect(Exiv2::ExifData &exifData,
+                                 dt_image_t *img)
+{
+  static bool (*const readers[])(Exiv2::ExifData &, int *, int *) =
+  {
+    _camera_aspect_canon,
+    _camera_aspect_olympus,
+  };
+
+  for(size_t i = 0; i < sizeof(readers) / sizeof(readers[0]); i++)
+  {
+    int d = 0, n = 0;
+
+    if(readers[i](exifData, &d, &n) && d > 0 && n > 0)
+    {
+      img->camera_ratio_d = d;
+      img->camera_ratio_n = n;
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
 static void _check_linear_response_limit(Exiv2::ExifData &exifData,
                                          dt_image_t *img)
 {
@@ -927,8 +1065,267 @@ static void _check_linear_response_limit(Exiv2::ExifData &exifData,
   }
 
   if(found_one)
-    dt_print(DT_DEBUG_IMAGEIO, "[exif] `%s` has LinearResponseLimit %.4f",
+    dt_print(DT_DEBUG_IMAGEIO | DT_DEBUG_VERBOSE, "[exif] `%s` has LinearResponseLimit %.4f",
       img->filename, img->linear_response_limit);
+}
+
+static bool _valid_dng_matrix(const float *M)
+{
+  const float det = M[0] * (M[4] * M[8] - M[5] * M[7])
+                 -  M[1] * (M[3] * M[8] - M[5] * M[6])
+                 +  M[2] * (M[3] * M[7] - M[4] * M[6]);
+  return fabsf(det) > 1e-6f;
+}
+
+static int _check_forward_matrix(Exiv2::ExifData &exifData,
+                                         dt_image_t *img)
+{
+  Exiv2::ExifData::const_iterator pos;
+  dt_mark_colormatrix_invalid(&img->dng_forward_matrix[0]);
+
+  float FM[3][9];
+  float CC[3][9];
+  float AB[9];
+
+  for(int k = 0; k < 3; k++)    // for each illuminant
+  {
+    for(int y = 0; y < 3; y++)
+      for(int x = 0; x < 3; x++)
+      {
+        const int i = 3 * y + x;
+        FM[k][i] = CC[k][i] = AB[i] = (x == y) ? 1.0f : 0.0f;
+      }
+  }
+
+  gboolean has_FM[3] = { FALSE, FALSE, FALSE };
+  gboolean has_CC[3] = { FALSE, FALSE, FALSE };
+
+  dt_dng_illuminant_t illu[3] = { DT_LS_Unknown, DT_LS_Unknown, DT_LS_Unknown };
+
+  if(FIND_EXIF_TAG("Exif.Image.CalibrationIlluminant1"))
+    illu[0] = MIN(DT_LS_Other, (dt_dng_illuminant_t) pos->toLong());
+  if(FIND_EXIF_TAG("Exif.Image.CalibrationIlluminant2"))
+    illu[1] = MIN(DT_LS_Other, (dt_dng_illuminant_t) pos->toLong());
+
+#if EXIV2_TEST_VERSION(0,27,4)
+  Exiv2::ExifData::const_iterator ab_pos =
+    exifData.findKey(Exiv2::ExifKey("Exif.Image.AnalogBalance"));
+  if(ab_pos != exifData.end() && ab_pos->count() == 3)
+  {
+    AB[0] = ab_pos->toFloat(0);
+    AB[4] = ab_pos->toFloat(1);
+    AB[8] = ab_pos->toFloat(2);
+  }
+  if(FIND_EXIF_TAG("Exif.Image.CalibrationIlluminant3"))
+    illu[2] = MIN(DT_LS_Other, (dt_dng_illuminant_t) pos->toLong());
+#endif
+
+  Exiv2::ExifData::const_iterator fm1_pos =
+    exifData.findKey(Exiv2::ExifKey("Exif.Image.ForwardMatrix1"));
+  if(fm1_pos != exifData.end() && fm1_pos->count() == 9)
+  {
+    for(int i = 0; i < 9; i++) FM[0][i] = fm1_pos->toFloat(i);
+    has_FM[0] = _valid_dng_matrix(FM[0]);
+    if(!has_FM[0])
+      dt_print(DT_DEBUG_IMAGEIO | DT_DEBUG_VERBOSE, "Found ForwardMatrix1 is not valid");
+  }
+
+  Exiv2::ExifData::const_iterator cc1_pos =
+    exifData.findKey(Exiv2::ExifKey("Exif.Image.CameraCalibration1"));
+  if(cc1_pos != exifData.end() && cc1_pos->count() == 9)
+  {
+    for(int i = 0; i < 9; i++) CC[0][i] = cc1_pos->toFloat(i);
+    has_CC[0] = TRUE;
+  }
+
+  Exiv2::ExifData::const_iterator fm2_pos =
+    exifData.findKey(Exiv2::ExifKey("Exif.Image.ForwardMatrix2"));
+  if(fm2_pos != exifData.end() && fm2_pos->count() == 9)
+  {
+    for(int i = 0; i < 9; i++) FM[1][i] = fm2_pos->toFloat(i);
+    has_FM[1] = _valid_dng_matrix(FM[1]);
+    if(!has_FM[1])
+      dt_print(DT_DEBUG_IMAGEIO | DT_DEBUG_VERBOSE, "Found ForwardMatrix2 is not valid");
+  }
+
+  Exiv2::ExifData::const_iterator cc2_pos =
+    exifData.findKey(Exiv2::ExifKey("Exif.Image.CameraCalibration2"));
+  if(cc2_pos != exifData.end() && cc2_pos->count() == 9)
+  {
+    for(int i = 0; i < 9; i++) CC[1][i] = cc2_pos->toFloat(i);
+    has_CC[1] = TRUE;
+  }
+
+#if EXIV2_TEST_VERSION(0,27,4)
+  Exiv2::ExifData::const_iterator fm3_pos =
+    exifData.findKey(Exiv2::ExifKey("Exif.Image.ForwardMatrix3"));
+  if(fm3_pos != exifData.end() && fm3_pos->count() == 9)
+  {
+    for(int i = 0; i < 9; i++) FM[2][i] = fm3_pos->toFloat(i);
+    has_FM[2] = _valid_dng_matrix(FM[2]);
+    if(!has_FM[2])
+      dt_print(DT_DEBUG_IMAGEIO | DT_DEBUG_VERBOSE, "Found ForwardMatrix3 is not valid");
+  }
+
+  Exiv2::ExifData::const_iterator cc3_pos =
+    exifData.findKey(Exiv2::ExifKey("Exif.Image.CameraCalibration3"));
+  if(cc3_pos != exifData.end() && cc3_pos->count() == 9)
+  {
+    for(int i = 0; i < 9; i++) CC[2][i] = cc3_pos->toFloat(i);
+    has_CC[2] = TRUE;
+  }
+#endif
+
+  // Find the best illuminant
+  int sel_illu = -1;
+
+  int min_temp = 100000;
+  const int D65temp = _illu_to_temp(DT_LS_D65);
+  int delta_min = D65temp;
+
+  // Which illuminant will be used? Looking for D50 as we use that in the pipe
+  for(int i = 0; i < 3; ++i)
+  {
+    if(illu[i] != DT_LS_Unknown)
+    {
+      const int temp_cur = _illu_to_temp(illu[i]);
+      min_temp = MIN(min_temp, temp_cur);
+      const int delta_cur = abs(temp_cur - D65temp);
+      if(delta_cur <= delta_min)
+      {
+        sel_illu = i;
+        delta_min = delta_cur;
+      }
+    }
+  }
+
+  // We only want a valid forward matrix if we got an illu and matrix are good
+  const gboolean has_forward_illuminant = sel_illu >= 0 && sel_illu < 3 && has_FM[sel_illu];
+  if(!has_forward_illuminant)
+    return -1;
+
+  // CameraToXYZ = ForwardMatrix * Inverse(AnalogBalance * CameraCalibration)
+  // (white balance D is applied later, upstream, via temperature.iop's wb_coeffs)
+  float DT_ALIGNED_ARRAY ABxCC[9];
+  float DT_ALIGNED_ARRAY ABxCC_inv[9];
+  mat3mul(ABxCC, AB, CC[sel_illu]);
+  if(mat3inv(ABxCC_inv, ABxCC) == 0)
+  {
+    // Per the DNG spec, ForwardMatrix maps white-balanced camera values
+    // to XYZ D50, *not* D65. dt_colorspaces_create_xyzmatrix_profile()
+    // (used later in colorin.c) assumes a D65-referred cam->XYZ matrix,
+    // same as d65_color_matrix, so adapt D50 -> D65 here using the same
+    // Bradford matrix already tabulated for the D50 illuminant entry.
+    float DT_ALIGNED_ARRAY cam_to_xyz_d50[9];
+    mat3mul(cam_to_xyz_d50, FM[sel_illu], ABxCC_inv);
+    mat3mul(img->dng_forward_matrix, illuminant_data[DT_LS_D50].CA, cam_to_xyz_d50);
+    dt_print(DT_DEBUG_IMAGEIO,
+        "forward illuminant is %s: from [1] %s, [2] %s%s%s",
+                _illu_to_str(illu[sel_illu]),
+                _illu_to_str(illu[0]), _illu_to_str(illu[1]),
+                illu[2] ? ", [3] " : "", illu[2] ? _illu_to_str(illu[2]) : "" );
+    _print_matrix_data("img forward matrix", 0, img->dng_forward_matrix);
+    _print_matrix_data(has_CC[sel_illu] ? "calibration matrix" : "ident calibration matrix", 0, CC[sel_illu]);
+  }
+  return dt_is_valid_colormatrix(img->dng_forward_matrix[0]) ? sel_illu : -1;
+}
+
+static void _check_profile_look_table(Exiv2::ExifData &exifData,
+                                      dt_image_t *img,
+                                      int sel_illu)
+{
+  g_free(img->profile_hsm_data);
+  img->profile_hsm_data = NULL;
+  img->profile_hsm_data_size = 0;
+  img->profile_hsm_hue_div = img->profile_hsm_sat_div = img->profile_hsm_val_div = img->profile_hsm_encoding = 0;
+
+  if(sel_illu < 0)
+  {
+    Exiv2::ExifData::const_iterator pos;
+    // We calculate the illu as we do while reading metadata ...
+    dt_dng_illuminant_t illu[3] = { DT_LS_Unknown, DT_LS_Unknown, DT_LS_Unknown };
+    if(FIND_EXIF_TAG("Exif.Image.CalibrationIlluminant1"))
+      illu[0] = MIN(DT_LS_Other, (dt_dng_illuminant_t) pos->toLong());
+    if(FIND_EXIF_TAG("Exif.Image.CalibrationIlluminant2"))
+      illu[1] = MIN(DT_LS_Other, (dt_dng_illuminant_t) pos->toLong());
+#if EXIV2_TEST_VERSION(0,27,4)
+    if(FIND_EXIF_TAG("Exif.Image.CalibrationIlluminant3"))
+      illu[2] = MIN(DT_LS_Other, (dt_dng_illuminant_t) pos->toLong());
+#endif
+    // Find illuminant as we do for d65 matrix to use the same hsm profile if there
+    // was no forward matrix and we use the profile with the matching d65 illuminant.
+    sel_illu = -1;
+    int sel_temp = 0;
+    int min_temp = 100000;
+    const int D65temp = _illu_to_temp(DT_LS_D65);
+    int delta_min = D65temp;
+    for(int i = 0; i < 3; ++i)
+    {
+      if(illu[i] != DT_LS_Unknown)
+      {
+        const int temp_cur = _illu_to_temp(illu[i]);
+        min_temp = MIN(min_temp, temp_cur);
+        const int delta_cur = abs(temp_cur - D65temp);
+        if(temp_cur > sel_temp && delta_cur <= delta_min)
+        {
+          sel_illu = i;
+          sel_temp = temp_cur;
+          delta_min = delta_cur;
+        }
+      }
+    }
+    if(sel_illu < 0 || illu[sel_illu] == DT_LS_Unknown)
+      return;
+  }
+
+  Exiv2::ExifData::const_iterator enc_pos =
+    exifData.findKey(Exiv2::ExifKey("Exif.Image.ProfileHueSatMapEncoding"));
+  if(enc_pos != exifData.end())
+  {
+    img->profile_hsm_encoding = (int)enc_pos->toLong(0);  // 0=linear, 1=sRGB
+  }
+
+  Exiv2::ExifData::const_iterator dims_pos =
+    exifData.findKey(Exiv2::ExifKey("Exif.Image.ProfileHueSatMapDims"));
+  if(dims_pos != exifData.end() && (dims_pos->count() == 2 || dims_pos->count() == 3))
+  {
+    const auto hue_div = dims_pos->toLong(0);
+    const auto sat_div = dims_pos->toLong(1);
+    const auto val_div = dims_pos->count() == 3 ? dims_pos->toLong(2) : 1;
+    if(hue_div >= 1 && sat_div >= 2 && val_div >= 1
+       && hue_div <= G_MAXINT / 3 / sat_div / val_div)
+    {
+      const int n_entries = hue_div * sat_div * val_div * 3;
+      const char *keys[] = {
+        "Exif.Image.ProfileHueSatMapData1",
+        "Exif.Image.ProfileHueSatMapData2",
+#if EXIV2_TEST_VERSION(0,27,4)
+        "Exif.Image.ProfileHueSatMapData3"
+#endif
+      };
+      int index = sel_illu >= 0 && sel_illu < (int)G_N_ELEMENTS(keys) ? sel_illu : 0;
+      Exiv2::ExifData::const_iterator pos = exifData.findKey(Exiv2::ExifKey(keys[index]));
+      // DNG specs allows to provide just one hsm profile.
+      if(pos == exifData.end() && index != 0)
+      {
+       index = 0;
+       pos = exifData.findKey(Exiv2::ExifKey(keys[index]));
+      }
+      if(pos != exifData.end() && (int)pos->count() == n_entries)
+      {
+        img->profile_hsm_data = (float *)g_malloc_n(n_entries, sizeof(float));
+        for(int i = 0; i < n_entries; i++)
+          img->profile_hsm_data[i] = pos->toFloat(i);
+        img->profile_hsm_hue_div = hue_div;
+        img->profile_hsm_sat_div = sat_div;
+        img->profile_hsm_val_div = val_div;
+        img->profile_hsm_data_size = sizeof(float) * n_entries;
+        dt_print(DT_DEBUG_IMAGEIO, "[exif] found ProfileHueSatMapData%d (%dx%dx%d), %s encoding",
+                 index + 1, img->profile_hsm_hue_div, img->profile_hsm_sat_div, img->profile_hsm_val_div,
+                 img->profile_hsm_encoding ? "sRGB" : "linear");
+      }
+    }
+  }
 }
 
 static gboolean _check_dng_opcodes(Exiv2::ExifData &exifData,
@@ -1250,10 +1647,9 @@ static void _check_highlight_preservation(Exiv2::ExifData &exifData,
       else if(dr == 400)
 	img->exif_highlight_preservation = 2.0f;
     }
-    else if(FIND_EXIF_TAG("Exif.Nikon3.ColorSpace"))
+    else if(FIND_EXIF_TAG("Exif.Nikon3.ColorSpace") && pos->toLong() == 4) // HLG tone mode
     {
-      if(pos->toLong() == 4)  // HLG tone mode
-	img->exif_highlight_preservation = 2.0f;
+      img->exif_highlight_preservation = 2.0f;
     }
     else if(FIND_EXIF_TAG("Exif.Nikon3.ActiveDLighting"))
     {
@@ -1347,9 +1743,30 @@ static void _check_highlight_preservation(Exiv2::ExifData &exifData,
     }
 }
 
+// some Panasonic and Olympus bodies apply a vignetting gain to the raw data
+// themselves, which a Lensfun profile then corrects a second time
+static void _check_shading_compensation(Exiv2::ExifData &exifData,
+                                        dt_image_t *img)
+{
+  Exiv2::ExifData::const_iterator pos;
+
+  if(FIND_EXIF_TAG("Exif.Panasonic.0x008a")
+     || FIND_EXIF_TAG("Exif.OlympusCs.0x050c"))
+  {
+    img->exif_shading_compensation = pos->count() == 1 && pos->toLong() == 1;
+    if(img->exif_shading_compensation)
+      dt_print(DT_DEBUG_IMAGEIO, "[exif] `%s` has %s on",
+               img->filename, pos->key().c_str());
+  }
+}
+
 void dt_exif_img_check_additional_tags(dt_image_t *img,
                                        const char *filename)
 {
+  // a reload starts from the cached image, so clear the flag before
+  // anything that can return early
+  img->exif_shading_compensation = FALSE;
+
   try
   {
     std::unique_ptr<Exiv2::Image> image(Exiv2::ImageFactory::open(WIDEN(filename)));
@@ -1359,10 +1776,14 @@ void dt_exif_img_check_additional_tags(dt_image_t *img,
     if(!exifData.empty())
     {
       _check_usercrop(exifData, img);
+      _check_camera_aspect(exifData, img);
       _check_dng_opcodes(exifData, img);
       _check_lens_correction_data(exifData, img);
       _check_linear_response_limit(exifData, img);
+      const int sel_illu = _check_forward_matrix(exifData, img);
+      _check_profile_look_table(exifData, img, sel_illu);
       _check_highlight_preservation(exifData, img);
+      _check_shading_compensation(exifData, img);
     }
     return;
   }
@@ -1674,7 +2095,9 @@ static bool _exif_decode_exif_data(dt_image_t *img, Exiv2::ExifData &exifData)
       }
     }
 
-    if(_check_usercrop(exifData, img))
+    // both are read, so no short-circuiting here
+    const bool has_usercrop = _check_usercrop(exifData, img);
+    if(_check_camera_aspect(exifData, img) || has_usercrop)
     {
       img->flags |= DT_IMAGE_HAS_ADDITIONAL_EXIF_TAGS;
       guint tagid = 0;
@@ -2099,21 +2522,8 @@ static bool _exif_decode_exif_data(dt_image_t *img, Exiv2::ExifData &exifData)
     // Read embedded color matrix and DNG related tags.
     if(FIND_EXIF_TAG("Exif.Image.DNGVersion"))
     {
-      gboolean missing_sample = FALSE;
-      gboolean modified_dng = FALSE;
-
-      // All known camera vendors writing native dng files support this tag according to specs.
-      if(FIND_EXIF_TAG("Exif.Image.OriginalRawFileName"))
-      {
-        std::string str = pos->print(&exifData);
-        gchar *name = g_ascii_strup(str.c_str(), str.length());
-        modified_dng = !g_str_has_suffix(name, ".DNG");
-        g_free(name);
-      }
-
       // initialize matrixes and data with noop / defaults
       float CM[3][9];
-      float FM[3][9];
       float CC[3][9];
       float AB[9];
 
@@ -2122,19 +2532,18 @@ static bool _exif_decode_exif_data(dt_image_t *img, Exiv2::ExifData &exifData)
           for(int x = 0; x < 3; x++)
           {
             const int i = 3 * y + x;
-            CM[k][i] = FM[k][i] = CC[k][i] = AB[i] = x == y ? 1.0f : 0.0f;
+            CM[k][i] = CC[k][i] = AB[i] = x == y ? 1.0f : 0.0f;
           }
 
       // flags about what we got as exif tags
       gboolean has_CM[3] = { FALSE, FALSE, FALSE };
-      gboolean has_FM[3] = { FALSE, FALSE, FALSE };
       gboolean has_CC[3] = { FALSE, FALSE, FALSE };
       gboolean has_AB = FALSE;
 
       dt_dng_illuminant_t illu[3] = { DT_LS_Unknown, DT_LS_Unknown, DT_LS_Unknown };
 
       // make sure for later testing fallback later via
-      // `find_temperature_from_raw_coeffs` if there is no valid illuminant
+      // `find_illuminant_xy_from_as_shot_coeffs` if there is no valid illuminant
       dt_mark_colormatrix_invalid(&img->d65_color_matrix[0]);
 
 #if EXIV2_TEST_VERSION(0,27,4)
@@ -2174,14 +2583,6 @@ static bool _exif_decode_exif_data(dt_image_t *img, Exiv2::ExifData &exifData)
           for(int i = 0; i < 9; i++) CC[0][i] = cc1_pos->toFloat(i);
           has_CC[0] = TRUE;
         }
-
-        Exiv2::ExifData::const_iterator fm1_pos =
-          exifData.findKey(Exiv2::ExifKey("Exif.Image.ForwardMatrix1"));
-        if(fm1_pos != exifData.end() && fm1_pos->count() == 9)
-        {
-          for(int i = 0; i < 9; i++) FM[0][i] = fm1_pos->toFloat(i);
-          has_FM[0] = TRUE;
-        }
       }
 
       Exiv2::ExifData::const_iterator cm2_pos =
@@ -2197,14 +2598,6 @@ static bool _exif_decode_exif_data(dt_image_t *img, Exiv2::ExifData &exifData)
         {
           for(int i = 0; i < 9; i++) CC[1][i] = cc2_pos->toFloat(i);
           has_CC[1] = TRUE;
-        }
-
-        Exiv2::ExifData::const_iterator fm2_pos =
-          exifData.findKey(Exiv2::ExifKey("Exif.Image.ForwardMatrix2"));
-        if(fm2_pos != exifData.end() && fm2_pos->count() == 9)
-        {
-          for(int i = 0; i < 9; i++) FM[1][i] = fm2_pos->toFloat(i);
-          has_FM[1] = TRUE;
         }
       }
 
@@ -2223,14 +2616,6 @@ static bool _exif_decode_exif_data(dt_image_t *img, Exiv2::ExifData &exifData)
           for(int i = 0; i < 9; i++) CC[2][i] = cc3_pos->toFloat(i);
           has_CC[2] = TRUE;
         }
-
-        Exiv2::ExifData::const_iterator fm3_pos =
-          exifData.findKey(Exiv2::ExifKey("Exif.Image.ForwardMatrix3"));
-        if(fm3_pos != exifData.end() && fm3_pos->count() == 9)
-        {
-          for(int i = 0; i < 9; i++) FM[2][i] = fm3_pos->toFloat(i);
-          has_FM[2] = TRUE;
-        }
       }
 #endif
 
@@ -2240,17 +2625,13 @@ static bool _exif_decode_exif_data(dt_image_t *img, Exiv2::ExifData &exifData)
 
       for(int k = 0; k < 3; k++)
       {
-        const gboolean anymat = has_CM[k] || has_CC[k] || has_FM[k];
+        const gboolean anymat = has_CM[k] || has_CC[k];
 
-        // Currently dt does not support DT_LS_Other so we do a fallback but backreport and request samples
+        // Currently dt does not support DT_LS_Other so we log this
         if(illu[k] == DT_LS_Other)
         {
-          if(!modified_dng)
-          {
-            dt_print(DT_DEBUG_IMAGEIO, "detected not-implemented OtherIlluminant in `%s`", img->filename);
-            missing_sample = TRUE;
-          }
           illu[k] = DT_LS_D65;
+          dt_print(DT_DEBUG_IMAGEIO, "undefined CalibrationIlluminant%i falling back to D65", k+1);
         }
 
         if(illu[k] != DT_LS_Unknown)
@@ -2260,7 +2641,6 @@ static bool _exif_decode_exif_data(dt_image_t *img, Exiv2::ExifData &exifData)
 
         if(has_CM[k]) _print_matrix_data("has ColorMatrix", k+1, CM[k]);
         if(has_CC[k]) _print_matrix_data("has CameraCalibration", k+1, CC[k]);
-        if(has_FM[k]) _print_matrix_data("has ForwardMatrix", k+1, FM[k]);
       }
 
       // Find the best illuminant
@@ -2269,7 +2649,6 @@ static bool _exif_decode_exif_data(dt_image_t *img, Exiv2::ExifData &exifData)
       int sel_illu = -1;
 
       int sel_temp = 0;
-      int found_illus = 0;
       int min_temp = 100000;
       const int D65temp = _illu_to_temp(DT_LS_D65);
       int delta_min = D65temp;
@@ -2289,17 +2668,8 @@ static bool _exif_decode_exif_data(dt_image_t *img, Exiv2::ExifData &exifData)
             sel_temp = temp_cur;
             delta_min = delta_cur;
           }
-          found_illus++;
         }
       }
-
-      const gboolean interpolate = found_illus > 1 && sel_temp > D65temp && min_temp < D65temp && min_temp > 0;
-      if(interpolate && !modified_dng)
-      {
-        dt_print(DT_DEBUG_IMAGEIO, "special exif illuminants in `%s`", img->filename);
-        missing_sample = TRUE;
-      }
-
 
       // If there is none defined we'll use the first valid color matrix assuming it's D65 (keep dt < 3.8 behavior).
       if(sel_illu == -1)
@@ -2320,17 +2690,12 @@ static bool _exif_decode_exif_data(dt_image_t *img, Exiv2::ExifData &exifData)
       if(sel_illu > -1 && sel_illu < 3)
       {
         const dt_dng_illuminant_t illuminant = illu[sel_illu];
-        const gboolean forward_suggested = has_FM[sel_illu];
-        if(forward_suggested && !modified_dng)
-          missing_sample = TRUE;
+
         dt_print(DT_DEBUG_IMAGEIO,
-          "[exif] %s%s%s: selected from  [1] %s (%iK), [2] %s (%iK), [3] %s (%iK)",
-                 _illu_to_str(illuminant),
-                interpolate ? " (should be interpolated)" : "",
-                forward_suggested ? " (forward)" : "",
-                 _illu_to_str(illu[0]), _illu_to_temp(illu[0]),
-                 _illu_to_str(illu[1]), _illu_to_temp(illu[1]),
-                 _illu_to_str(illu[2]), _illu_to_temp(illu[2]));
+          "closest illuminant is %s: from [1] %s, [2] %s%s%s",
+                  _illu_to_str(illuminant),
+                  _illu_to_str(illu[0]), _illu_to_str(illu[1]),
+                  illu[2] ? ", [3] " : "", illu[2] ? _illu_to_str(illu[2]) : "" );
 
         float DT_ALIGNED_ARRAY cameratoXYZ[9];
         float DT_ALIGNED_ARRAY ABxCC[9];
@@ -2339,15 +2704,7 @@ static bool _exif_decode_exif_data(dt_image_t *img, Exiv2::ExifData &exifData)
         mat3mul(cameratoXYZ, ABxCC, CM[sel_illu]);
 
         mat3mul(img->d65_color_matrix, illuminant_data[illuminant].CA, cameratoXYZ);
-        _print_matrix_data("dt_image_t d65_color_matrix", 0, img->d65_color_matrix);
-      }
-      if(missing_sample)
-      {
-        guint tagid = 0;
-        char tagname[32];
-        snprintf(tagname, sizeof(tagname), "darktable|issue|no-samples");
-        dt_tag_new(tagname, &tagid);
-        dt_tag_attach(tagid, img->id, FALSE, FALSE);
+        _print_matrix_data("img d65_color_matrix", 0, img->d65_color_matrix);
       }
     }
 
@@ -2703,6 +3060,51 @@ gboolean dt_exif_read(dt_image_t *img,
              path,
              e.what());
     return TRUE;
+  }
+}
+
+gboolean dt_exif_get_dimensions(const char *path, int *width, int *height)
+{
+  try
+  {
+    std::unique_ptr<Exiv2::Image> image(Exiv2::ImageFactory::open(WIDEN(path)));
+    if(!image.get()) return FALSE;
+    read_metadata_threadsafe(image);
+    const int w = (int)image->pixelWidth();
+    const int h = (int)image->pixelHeight();
+    if(w <= 0 || h <= 0) return FALSE;
+    *width = w;
+    *height = h;
+    return TRUE;
+  }
+  catch(const std::exception &)
+  {
+    // an unreadable or unrecognized file is not worth reporting here: the
+    // caller has a fallback and says how often it used it
+    return FALSE;
+  }
+}
+
+// must run AFTER dt_exif_write_blob(), which merges the source image's
+// metadata into the output and would otherwise overwrite this
+gboolean dt_exif_xmp_write_neural_restore(const char *path, const char *task)
+{
+  if(!path || !task) return FALSE;
+  try
+  {
+    std::unique_ptr<Exiv2::Image> image(Exiv2::ImageFactory::open(WIDEN(path)));
+    if(!image.get()) return FALSE;
+    read_metadata_threadsafe(image);
+    image->xmpData()["Xmp.darktable.neural_restore"] = task;
+    write_metadata_threadsafe(image);
+    return TRUE;
+  }
+  catch(Exiv2::AnyError &e)
+  {
+    std::string s(e.what());
+    dt_print(DT_DEBUG_ALWAYS,
+             "[exif] dt_exif_xmp_write_neural_restore: %s", s.c_str());
+    return FALSE;
   }
 }
 
@@ -4099,15 +4501,23 @@ static void _add_mask_entries_to_db(const dt_imgid_t imgid,
   // If it's a group: recurse into the children first
   if(entry->mask_type & DT_MASKS_GROUP)
   {
-    dt_masks_point_group_t *group = (dt_masks_point_group_t *)entry->mask_points;
-    if((int)(entry->mask_nb * sizeof(dt_masks_point_group_t)) != entry->mask_points_len)
+    // the points are stored at the size of the masks version that wrote them
+    const size_t stride = dt_masks_point_stride(DT_MASKS_GROUP, entry->mask_version,
+                                                sizeof(dt_masks_point_group_t));
+    if((size_t)entry->mask_nb * stride != (size_t)entry->mask_points_len)
     {
       dt_print(DT_DEBUG_ALWAYS,
                "[masks] error loading masks from XMP file, bad binary blob size.");
       return;
     }
+    const char *const points = (const char *)entry->mask_points;
     for(int i = 0; i < entry->mask_nb; i++)
-      _add_mask_entries_to_db(imgid, mask_entries, group[i].formid);
+    {
+      dt_mask_id_t formid;
+      memcpy(&formid, points + i * stride + offsetof(dt_masks_point_group_t, formid),
+             sizeof(formid));
+      _add_mask_entries_to_db(imgid, mask_entries, formid);
+    }
   }
 
   _add_mask_entry_to_db(imgid, entry);
@@ -4791,6 +5201,25 @@ gboolean dt_exif_xmp_read(dt_image_t *img,
   return FALSE;
 }
 
+// append a brand-new (never-before-present) key/value pair straight onto
+// xmpData, without Exiv2::XmpData::operator[]'s implicit findKey() lookup.
+// operator[] always linear-scans the whole (vector-backed) xmpData first to
+// see whether the key already exists, even when the caller already knows it
+// doesn't -- for a history stack with many entries (each contributing several
+// masks_history[n]/history[n] array-element keys) that turns populating this
+// array into O(n^2) in the number of XMP entries, the same class of bug fixed
+// for tag removal in _remove_known_keys/_deleteXmpTag. Every masks_history[n]
+// and history[n] key below is a fresh index that cannot already exist in
+// xmpData (by the same "caller already stripped the known dt keys" contract
+// _remove_known_keys documents, relied on already by this function's own
+// xmpData.add() calls for the two top-level array keys), so add() is safe.
+template <typename T>
+static void _xmp_add_new(Exiv2::XmpData &xmpData, const char *key, const T &value)
+{
+  Exiv2::XmpTextValue v(Exiv2::toString(value));
+  xmpData.add(Exiv2::XmpKey(key), &v);
+}
+
 // add history metadata to XmpData
 static void _set_xmp_dt_history(Exiv2::XmpData &xmpData,
                                 const dt_imgid_t imgid,
@@ -4835,28 +5264,28 @@ static void _set_xmp_dt_history(Exiv2::XmpData &xmpData,
 
     snprintf(key, sizeof(key),
              "Xmp.darktable.masks_history[%d]/darktable:mask_num", num);
-    xmpData[key] = mask_num;
+    _xmp_add_new(xmpData, key, mask_num);
     snprintf(key, sizeof(key),
              "Xmp.darktable.masks_history[%d]/darktable:mask_id", num);
-    xmpData[key] = mask_id;
+    _xmp_add_new(xmpData, key, mask_id);
     snprintf(key, sizeof(key),
              "Xmp.darktable.masks_history[%d]/darktable:mask_type", num);
-    xmpData[key] = mask_type;
+    _xmp_add_new(xmpData, key, mask_type);
     snprintf(key, sizeof(key),
              "Xmp.darktable.masks_history[%d]/darktable:mask_name", num);
-    xmpData[key] = mask_name;
+    _xmp_add_new(xmpData, key, mask_name ? mask_name : "");
     snprintf(key, sizeof(key),
              "Xmp.darktable.masks_history[%d]/darktable:mask_version", num);
-    xmpData[key] = mask_version;
+    _xmp_add_new(xmpData, key, mask_version);
     snprintf(key, sizeof(key),
              "Xmp.darktable.masks_history[%d]/darktable:mask_points", num);
-    xmpData[key] = mask_d;
+    _xmp_add_new(xmpData, key, mask_d);
     snprintf(key, sizeof(key),
              "Xmp.darktable.masks_history[%d]/darktable:mask_nb", num);
-    xmpData[key] = mask_nb;
+    _xmp_add_new(xmpData, key, mask_nb);
     snprintf(key, sizeof(key),
              "Xmp.darktable.masks_history[%d]/darktable:mask_src", num);
-    xmpData[key] = mask_src;
+    _xmp_add_new(xmpData, key, mask_src);
 
     free(mask_d);
     free(mask_src);
@@ -4904,27 +5333,27 @@ static void _set_xmp_dt_history(Exiv2::XmpData &xmpData,
 
     snprintf(key, sizeof(key),
              "Xmp.darktable.history[%d]/darktable:num", num);
-    xmpData[key] = hist_num;
+    _xmp_add_new(xmpData, key, hist_num);
     snprintf(key, sizeof(key),
              "Xmp.darktable.history[%d]/darktable:operation", num);
-    xmpData[key] = operation;
+    _xmp_add_new(xmpData, key, operation);
     snprintf(key, sizeof(key),
              "Xmp.darktable.history[%d]/darktable:enabled", num);
-    xmpData[key] = enabled;
+    _xmp_add_new(xmpData, key, enabled);
     snprintf(key, sizeof(key),
              "Xmp.darktable.history[%d]/darktable:modversion", num);
-    xmpData[key] = modversion;
+    _xmp_add_new(xmpData, key, modversion);
     snprintf(key, sizeof(key),
              "Xmp.darktable.history[%d]/darktable:params", num);
-    xmpData[key] = params;
+    _xmp_add_new(xmpData, key, params);
     snprintf(key, sizeof(key),
              "Xmp.darktable.history[%d]/darktable:multi_name", num);
-    xmpData[key] = multi_name ? multi_name : "";
+    _xmp_add_new(xmpData, key, multi_name ? multi_name : "");
     snprintf(key, sizeof(key),
              "Xmp.darktable.history[%d]/darktable:multi_name_hand_edited", num);
-    xmpData[key] = multi_name_hand_edited;
+    _xmp_add_new(xmpData, key, multi_name_hand_edited);
     snprintf(key, sizeof(key), "Xmp.darktable.history[%d]/darktable:multi_priority", num);
-    xmpData[key] = multi_priority;
+    _xmp_add_new(xmpData, key, multi_priority);
 
     if(blendop_blob)
     {
@@ -4934,10 +5363,10 @@ static void _set_xmp_dt_history(Exiv2::XmpData &xmpData,
         dt_exif_xmp_encode((const unsigned char *)blendop_blob, blendop_params_len, NULL);
       snprintf(key, sizeof(key),
                "Xmp.darktable.history[%d]/darktable:blendop_version", num);
-      xmpData[key] = blendop_version;
+      _xmp_add_new(xmpData, key, blendop_version);
       snprintf(key, sizeof(key),
                "Xmp.darktable.history[%d]/darktable:blendop_params", num);
-      xmpData[key] = blendop_params;
+      _xmp_add_new(xmpData, key, blendop_params);
       free(blendop_params);
     }
 
@@ -5029,9 +5458,9 @@ GTimeSpan _convert_unix_to_gtimespan(const time_t unix)
 }
 
 // Read timestamps from XmpData
-void _read_xmp_timestamps(Exiv2::XmpData &xmpData,
-                          dt_image_t *img,
-                          const int xmp_version)
+static void _read_xmp_timestamps(Exiv2::XmpData &xmpData,
+                                 dt_image_t *img,
+                                 const int xmp_version)
 {
   Exiv2::XmpData::iterator pos;
 
@@ -5063,9 +5492,9 @@ void _read_xmp_timestamps(Exiv2::XmpData &xmpData,
 }
 
 // Read color harmony guides from XmpData
-void _read_xmp_harmony_guide(Exiv2::XmpData &xmpData,
-                             dt_image_t *img,
-                             const int xmp_version)
+static void _read_xmp_harmony_guide(Exiv2::XmpData &xmpData,
+                                    dt_image_t *img,
+                                    const int xmp_version)
 {
   Exiv2::XmpData::iterator pos;
 
@@ -5799,7 +6228,7 @@ static void _transform_face_tags(Exiv2::XmpData &xmp,
     points.emplace_back(r[1]);
   }
 
-  if(dt_dev_distort_transform_plus(dev, pipe, 0.0f,
+  if(dt_dev_distort_transform_plus(dev, pipe, 0,
                                    DT_DEV_TRANSFORM_DIR_ALL,
                                    points.data(), 4 * regions.size())
      != 1)

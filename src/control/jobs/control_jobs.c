@@ -26,6 +26,7 @@
 #include "common/hdr_alignment.h"
 #include "common/history.h"
 #include "common/history_snapshot.h"
+#include "common/dtdata.h"
 #include "common/image.h"
 #include "common/image_cache.h"
 #include "common/mipmap_cache.h"
@@ -50,12 +51,15 @@
 #include <gio/gio.h>
 #include <glib.h>
 #include <glib/gstdio.h>
+
 #ifndef _WIN32
 #include <glob.h>
 #endif
+
 #ifdef __APPLE__
 #include "osx/osx.h"
 #endif
+
 #ifdef _WIN32
 #include "win/dtwin.h"
 #include <utime.h>
@@ -101,6 +105,7 @@ typedef struct dt_control_export_t
   dt_colorspaces_color_profile_type_t icc_type;
   gchar *icc_filename;
   dt_iop_color_intent_t icc_intent;
+  int pq_peak_nits;
   gchar *metadata_export;
 } dt_control_export_t;
 
@@ -155,19 +160,8 @@ static void _update_progress(dt_job_t *job, double fraction, double *prev_time)
 static void _control_image_enumerator_job_film_init(dt_control_image_enumerator_t *t,
                                                       const int32_t filmid)
 {
-  sqlite3_stmt *stmt;
   /* get a list of images in filmroll */
-  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
-                              "SELECT id FROM main.images WHERE film_id = ?1", -1,
-                              &stmt, NULL);
-  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, filmid);
-
-  while(sqlite3_step(stmt) == SQLITE_ROW)
-  {
-    const dt_imgid_t imgid = sqlite3_column_int(stmt, 0);
-    t->index = g_list_append(t->index, GINT_TO_POINTER(imgid));
-  }
-  sqlite3_finalize(stmt);
+  t->index = g_list_concat(t->index, dt_film_get_images(filmid));
 }
 
 static void _collection_update(double *last_update,
@@ -363,13 +357,6 @@ static int32_t _control_write_sidecar_files_job_run(dt_job_t *job)
   dt_control_job_set_progress_message(job,
              ngettext("writing sidecar file","writing %zu sidecar files",nb_imgs), nb_imgs);
 
-  sqlite3_stmt *stmt;
-  DT_DEBUG_SQLITE3_PREPARE_V2
-    (dt_database_get(darktable.db),
-     "UPDATE main.images"
-     " SET write_timestamp = STRFTIME('%s', 'now')"
-     " WHERE id = ?1", -1,
-     &stmt, NULL);
   size_t count = 0;
   double prev_time = 0;
   for(GList *t = params->index ; t && !_job_cancelled(job) ; t = g_list_next(t))
@@ -389,17 +376,13 @@ static int32_t _control_write_sidecar_files_job_run(dt_job_t *job)
       {
         // put the timestamp into db. this can't be done in exif.cc
         // since that code gets called for the copy exporter, too
-        DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
-        sqlite3_step(stmt);
-        sqlite3_reset(stmt);
-        sqlite3_clear_bindings(stmt);
+        dt_image_set_write_timestamp_now(imgid);
       }
       dt_image_cache_read_release(img);
     }
     const double fraction = ++count / (double)nb_imgs;
     _update_progress(job, fraction, &prev_time);
   }
-  sqlite3_finalize(stmt);
   return 0;
 }
 
@@ -614,13 +597,10 @@ static int _control_merge_hdr_process(dt_imageio_module_data_t *datai,
   }
 
   // Authoritative per-frame guard on the *decoded* buffer.
-  // _control_merge_hdr_validate() gives a friendly early failure, but it can only
-  // see the cached image flags, which are derived from metadata and can lag what
-  // rawspeed actually decodes here: DT_IMAGE_MONOCHROME / DT_IMAGE_HDR and the CFA
-  // layout are only settled during the load. A monochrome raw in particular
-  // carries DT_IMAGE_RAW yet decodes to filters == 0. The accumulation loop below
-  // indexes the raw CFA mosaic and the result is written as a CFA DNG, so a
-  // non-CFA / non-uint16 buffer here must abort rather than corrupt the output.
+  // _control_merge_hdr_validate() only sees cached image flags, which are
+  // metadata-derived and can lag the decode -- a monochrome raw carries
+  // DT_IMAGE_RAW yet decodes to filters == 0. The loop below indexes a raw CFA
+  // mosaic and writes a CFA DNG, so anything else must abort here.
   if(image.buf_dsc.filters == 0u
      || image.buf_dsc.channels != 1
      || image.buf_dsc.datatype != TYPE_UINT16)
@@ -812,13 +792,10 @@ static gboolean _control_merge_hdr_validate(GList *images)
     g_strlcpy(filename, img->filename, sizeof(filename));
     dt_image_cache_read_release(img);
 
-    // exposure bracketing operates on the raw CFA mosaic; reject anything that
-    // is not raw, reject already-merged HDR DNGs (floating point raws carry the
-    // DT_IMAGE_HDR flag) which look like raws but are not exposure brackets, and
-    // reject monochrome raws (no CFA -> filters == 0, cannot be merged as a CFA
-    // mosaic). These flags are extension/metadata derived and may not yet be set
-    // for a not-yet-decoded frame; _control_merge_hdr_process() re-checks the
-    // decoded buffer as the authoritative guard.
+    // Exposure bracketing operates on the raw CFA mosaic, so reject non-raws,
+    // already-merged HDR DNGs (float raws carry DT_IMAGE_HDR) and monochrome
+    // raws (no CFA). These flags are metadata-derived and may not be set yet for
+    // an undecoded frame; _control_merge_hdr_process() is the real guard.
     if(!(flags & DT_IMAGE_RAW) || (flags & DT_IMAGE_HDR) || (flags & DT_IMAGE_MONOCHROME))
     {
       dt_control_log(_("HDR merge aborted: `%s' is not a raw exposure"
@@ -895,8 +872,7 @@ static int32_t _control_merge_hdr_job_run(dt_job_t *job)
 
   // Auto-reference pre-pass: probe every frame's feature richness and move the
   // richest one to the front, so it becomes both the geometry seed and the
-  // alignment reference (mirrors align_and_blend.py --auto-reference). Costs one
-  // extra decode pass, hence opt-in.
+  // alignment reference. Costs one extra decode pass, hence opt-in.
 #ifdef HAVE_OPENCV
   if(d.align_enabled && total > 1
      && dt_conf_get_bool("plugins/lighttable/hdr_merge_auto_reference"))
@@ -1188,9 +1164,31 @@ static int32_t _control_monochrome_images_job_run(dt_job_t *job)
 
 static char *_get_image_list(GList *l)
 {
+  // checking for an empty GList
+  if(l == NULL)
+  {
+    // is logged because such a call is a sign of a logical error elsewhere in the code
+    dt_print(DT_DEBUG_ALWAYS,
+             "[control_jobs] _get_image_list was called with empty GList, this should not happen");
+    return strdup("");
+  }
+
   const guint size = g_list_length(l);
   char num[8];
+
   char *buffer = calloc(size, sizeof(num));
+  // allocation size here is guaranteed to be non-zero
+  // so returning NULL from calloc is a result of memory allocation failure
+  if(buffer == NULL)
+  {
+    dt_print(DT_DEBUG_ALWAYS,
+             "[control_jobs] failed to allocate memory in _get_image_list");
+    // allocation in strdup could also fail, although extremely unlikely,
+    // given the tiny request size :)
+    // but at least we tried to return as correctly as possible
+    return strdup("");
+  }
+
   gboolean first = TRUE;
 
   buffer[0] = '\0';
@@ -1208,36 +1206,12 @@ static char *_get_image_list(GList *l)
 
 static void _set_remove_flag(char *imgs)
 {
-  sqlite3_stmt *stmt = NULL;
-  DT_DEBUG_SQLITE3_PREPARE_V2
-    (dt_database_get(darktable.db),
-     "UPDATE main.images SET flags = (flags|?1) WHERE id IN (?2)", -1, &stmt, NULL);
-  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, DT_IMAGE_REMOVE);
-  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, imgs, -1, SQLITE_STATIC);
-  sqlite3_step(stmt);
-  sqlite3_finalize(stmt);
+  dt_image_add_flags_in_list(imgs, DT_IMAGE_REMOVE);
 }
 
 static GList *_get_full_pathname(char *imgs)
 {
-  sqlite3_stmt *stmt = NULL;
-  GList *list = NULL;
-  // clang-format off
-  DT_DEBUG_SQLITE3_PREPARE_V2
-    (dt_database_get(darktable.db),
-     "SELECT DISTINCT folder || '" G_DIR_SEPARATOR_S "' || filename"
-     " FROM main.images i, main.film_rolls f "
-     "   ON i.film_id = f.id"
-     " WHERE i.id IN (?1)",
-     -1, &stmt, NULL);
-  // clang-format on
-  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, imgs, -1, SQLITE_STATIC);
-  while(sqlite3_step(stmt) == SQLITE_ROW)
-  {
-    list = g_list_prepend(list, g_strdup((const gchar *)sqlite3_column_text(stmt, 0)));
-  }
-  sqlite3_finalize(stmt);
-  return g_list_reverse(list);  // list was built in reverse order, so un-reverse it
+  return dt_image_get_full_paths_in_list(imgs);
 }
 
 static int32_t _count_images_using_overlay(dt_imgid_t imgid)
@@ -1267,27 +1241,18 @@ static int32_t _control_remove_images_job_run(dt_job_t *job)
   const guint total = g_list_length(t);
   dt_control_job_set_progress_message(job, ngettext("removing %d image",
                                                     "removing %d images", total), total);
-  sqlite3_stmt *stmt = NULL;
-
   // check that we can safely remove the image
   gboolean remove_ok = TRUE;
-  DT_DEBUG_SQLITE3_PREPARE_V2
-    (dt_database_get(darktable.db),
-     "SELECT id FROM main.images WHERE id IN (?2) AND flags&?1=?1",
-     -1, &stmt, NULL);
-  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, DT_IMAGE_LOCAL_COPY);
-  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, imgs, -1, SQLITE_STATIC);
-
-  while(sqlite3_step(stmt) == SQLITE_ROW)
+  GList *local_copies = dt_image_get_with_flags_in_list(imgs, DT_IMAGE_LOCAL_COPY);
+  for(const GList *l = local_copies; l; l = g_list_next(l))
   {
-    const dt_imgid_t imgid = sqlite3_column_int(stmt, 0);
-    if(!dt_image_safe_remove(imgid))
+    if(!dt_image_safe_remove(GPOINTER_TO_INT(l->data)))
     {
       remove_ok = FALSE;
       break;
     }
   }
-  sqlite3_finalize(stmt);
+  g_list_free(local_copies);
   g_free(imgs);
 
   if(!remove_ok)
@@ -1459,7 +1424,7 @@ static gint _dt_delete_file_display_modal_dialog(const int send_to_trash,
 
   modal_dialog.dialog_result = GTK_RESPONSE_NONE;
 
-  dt_pthread_mutex_init(&modal_dialog.mutex, NULL);
+  dt_pthread_mutex_init(&modal_dialog.mutex);
   pthread_cond_init(&modal_dialog.cond, NULL);
 
   dt_pthread_mutex_lock(&modal_dialog.mutex);
@@ -1480,6 +1445,10 @@ static _dt_delete_status_t delete_file_from_disk
    _dt_delete_dialog_choice_t *delete_on_error)
 {
   _dt_delete_status_t delete_status = _DT_DELETE_STATUS_UNKNOWN;
+
+  // if the file does not exist on disk, it is already deleted
+  if(!g_file_test(filename, G_FILE_TEST_EXISTS))
+    return _DT_DELETE_STATUS_DELETED;
 
   GFile *gfile = g_file_new_for_path(filename);
   int send_to_trash = dt_conf_get_bool("send_to_trash");
@@ -1586,8 +1555,6 @@ static int32_t _control_delete_images_job_run(dt_job_t *job)
                                                     "deleting %d images", total)
                                          , total);
 
-  sqlite3_stmt *stmt;
-
   dt_collection_update(darktable.collection);
 
   // We need a list of files to regenerate .xmp files if there are duplicates
@@ -1595,15 +1562,6 @@ static int32_t _control_delete_images_job_run(dt_job_t *job)
 
   free(imgs);
 
-  DT_DEBUG_SQLITE3_PREPARE_V2
-    (dt_database_get(darktable.db),
-     "SELECT COUNT(*)"
-     " FROM main.images"
-     " WHERE filename IN (SELECT filename"
-     "                    FROM main.images"
-     "                    WHERE id = ?1)"
-     "       AND film_id IN (SELECT film_id FROM main.images WHERE id = ?1)",
-     -1, &stmt, NULL);
   double prev_time = 0;
   // loop through all images to delete
   while(t)
@@ -1626,13 +1584,7 @@ static int32_t _control_delete_images_job_run(dt_job_t *job)
     char filename[PATH_MAX] = { 0 };
     dt_image_full_path(imgid, filename, sizeof(filename), NULL);
 
-    int duplicates = 0;
-    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
-    if(sqlite3_step(stmt) == SQLITE_ROW)
-      duplicates = sqlite3_column_int(stmt, 0);
-
-    sqlite3_reset(stmt);
-    sqlite3_clear_bindings(stmt);
+    const int duplicates = dt_image_count_same_file(imgid);
 
     // remove from disk:
     if(duplicates == 1)
@@ -1670,6 +1622,20 @@ static int32_t _control_delete_images_job_run(dt_job_t *job)
               break;
           }
           g_list_free_full(files, g_free);
+
+          // .dtdata sidecars are found on their own: with lazy sidecar
+          // writing an xmp may not exist yet while the .dtdata does
+          if(delete_status == _DT_DELETE_STATUS_DELETED)
+          {
+            GList *data = dt_dtdata_find_all(filename);
+            for(GList *l = data; l; l = g_list_next(l))
+            {
+              delete_status = delete_file_from_disk(l->data, &delete_on_error);
+              if(delete_status != _DT_DELETE_STATUS_DELETED)
+                break;
+            }
+            g_list_free_full(data, g_free);
+          }
         }
       }
       else
@@ -1684,6 +1650,8 @@ static int32_t _control_delete_images_job_run(dt_job_t *job)
       // just delete the xmp file of the duplicate selected.
 
       dt_image_path_append_version(imgid, filename, sizeof(filename));
+      char datafile[PATH_MAX] = { 0 };
+      dt_dtdata_path_for_image(filename, datafile, sizeof(datafile));
       g_strlcat(filename, ".xmp", sizeof(filename));
 
       // remove image from db first ...
@@ -1693,6 +1661,8 @@ static int32_t _control_delete_images_job_run(dt_job_t *job)
 
       // ... and delete afterwards because removing will re-write the XMP
       delete_status = delete_file_from_disk(filename, &delete_on_error);
+      if(delete_status == _DT_DELETE_STATUS_DELETED && g_file_test(datafile, G_FILE_TEST_EXISTS))
+        delete_status = delete_file_from_disk(datafile, &delete_on_error);
     }
 
 delete_next_file:
@@ -1702,8 +1672,6 @@ delete_next_file:
     if(delete_status == _DT_DELETE_STATUS_STOP_PROCESSING)
       break;
   }
-
-  sqlite3_finalize(stmt);
 
   while(list)
   {
@@ -2259,6 +2227,9 @@ static int32_t _control_export_job_run(dt_job_t *job)
   GList *t = params->index;
   double prev_time = 0;
 
+  // the peak set when the export was queued, not the setting's current value
+  dt_ioppr_set_thread_pq_peak_nits(settings->pq_peak_nits);
+
   while(t && !_job_cancelled(job))
   {
     const dt_imgid_t imgid = GPOINTER_TO_INT(t->data);
@@ -2311,6 +2282,7 @@ static int32_t _control_export_job_run(dt_job_t *job)
     fraction += 1.0 / total;
     _update_progress(job, fraction, &prev_time);
   }
+  dt_ioppr_set_thread_pq_peak_nits(0);
   g_list_free_full(metadata.list, g_free);
 
   if(mstorage->finalize_store) mstorage->finalize_store(mstorage, sdata);
@@ -2701,8 +2673,14 @@ static void _add_history_job_data(const char *title,
                                   dt_job_execute_callback execute,
                                   _images_job_data_t *images_job_data)
 {
+  // nothing below will take ownership of the data
   if(!images_job_data->imgs || !execute)
+  {
+    g_list_free(images_job_data->imgs);
+    g_list_free(images_job_data->styles);
+    g_free(images_job_data);
     return;
+  }
 
   GList *link = darktable.develop
     ? g_list_find(images_job_data->imgs,
@@ -2734,6 +2712,14 @@ static void _add_history_job_data(const char *title,
                                                           (gpointer)images_job_data,
                                                           PROGRESS_BLOCKING, FALSE));
   }
+  else
+  {
+    // nothing left for a job either. the strings behind styles belong to
+    // the job above, which shallow-copied them
+    g_list_free(images_job_data->imgs);
+    g_list_free(images_job_data->styles);
+    g_free(images_job_data);
+  }
 }
 
 void dt_control_paste_history(GList *imgs)
@@ -2744,7 +2730,7 @@ void dt_control_paste_history(GList *imgs)
     return;
   }
 
-  _images_job_data_t *images_job_data = g_malloc(sizeof(_images_job_data_t));
+  _images_job_data_t *images_job_data = g_try_malloc(sizeof(_images_job_data_t));
   if(images_job_data)
   {
     images_job_data->imgs = imgs;
@@ -2775,7 +2761,7 @@ void dt_control_paste_parts_history(GList *imgs)
   if(res == GTK_RESPONSE_OK
      || res == GTK_RESPONSE_APPLY)
   {
-    _images_job_data_t *images_job_data = g_malloc(sizeof(_images_job_data_t));
+    _images_job_data_t *images_job_data = g_try_malloc(sizeof(_images_job_data_t));
     if(images_job_data)
     {
       images_job_data->imgs = imgs;
@@ -2832,7 +2818,7 @@ void dt_control_apply_styles(GList *imgs, GList *styles, const gboolean duplicat
   }
   else
   {
-    _images_job_data_t *images_job_data = g_malloc(sizeof(_images_job_data_t));
+    _images_job_data_t *images_job_data = g_try_malloc(sizeof(_images_job_data_t));
     if(images_job_data)
     {
       const int mode = dt_conf_get_int("plugins/lighttable/style/applymode");
@@ -2896,6 +2882,7 @@ void dt_control_export(GList *imgid_list,
                        const dt_colorspaces_color_profile_type_t icc_type,
                        const gchar *icc_filename,
                        const dt_iop_color_intent_t icc_intent,
+                       const int pq_peak_nits,
                        const gchar *metadata_export)
 {
   dt_job_t *job = dt_control_job_create(&_control_export_job_run, "export");
@@ -2952,6 +2939,7 @@ void dt_control_export(GList *imgid_list,
   data->icc_type = icc_type;
   data->icc_filename = g_strdup(icc_filename);
   data->icc_intent = icc_intent;
+  data->pq_peak_nits = pq_peak_nits;
   data->metadata_export = g_strdup(metadata_export);
 
   dt_control_job_add_progress(job, _("export images"), TRUE);
@@ -3398,8 +3386,8 @@ static int32_t _control_import_job_run(dt_job_t *job)
     if(currtime - last_prog_update > PROGRESS_UPDATE_INTERVAL)
     {
       last_prog_update = currtime;
-      dt_control_job_set_progress_message(job, ngettext("importing %d/%d image",
-                                                        "importing %d/%d images", cntr), cntr, total);
+      dt_control_job_set_progress_message(job, _("importing image %d/%d"),
+                                               cntr, total);
       dt_control_job_set_progress(job, fraction);
       g_usleep(100);
     }
@@ -3407,6 +3395,7 @@ static int32_t _control_import_job_run(dt_job_t *job)
   g_free(prev_output);
 
   dt_control_log(ngettext("imported %d image", "imported %d images", cntr), cntr);
+  dt_set_darktable_tags();
   dt_control_queue_redraw_center();
   DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_TAG_CHANGED);
   DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_GEOTAG_CHANGED, imgs, 0);
@@ -3433,7 +3422,7 @@ static void *_control_import_alloc()
   dt_control_image_enumerator_t *params = _control_image_enumerator_alloc();
   if(!params) return NULL;
 
-  params->data = g_malloc0(sizeof(dt_control_import_t));
+  params->data = g_try_malloc0(sizeof(dt_control_import_t));
   if(!params->data)
   {
     _control_import_job_cleanup(params);
